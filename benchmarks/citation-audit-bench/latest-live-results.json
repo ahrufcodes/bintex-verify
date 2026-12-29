@@ -1,0 +1,29 @@
+{
+  "benchmark": "bintex-citation-audit-bench-v1",
+  "mode": "live",
+  "ranAt": "2026-12-29T17:54:45.706Z",
+  "durationMs": 9867,
+  "totalCases": 20,
+  "statusExactMatch": "20/20",
+  "canonicalRecoveryMatch": "20/20",
+  "discrepancyFieldMatch": "8/8",
+  "byCategory": {
+    "clean_real": {
+      "total": 6,
+      "passed": 6
+    },
+    "minor_drift": {
+      "total": 3,
+      "passed": 3
+    },
+    "major_corruption": {
+      "total": 5,
+      "passed": 5
+    },
+    "fabricated": {
+      "total": 6,
+      "passed": 6
+    }
+  },
+  "failures": []
+}

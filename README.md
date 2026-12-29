@@ -1,5 +1,10 @@
 # bintex-verify
 
+[![CI](https://github.com/ahrufcodes/bintex-verify/actions/workflows/ci.yml/badge.svg)](https://github.com/ahrufcodes/bintex-verify/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
+[![Node >=20](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](./package.json)
+[![Zero Runtime Dependencies](https://img.shields.io/badge/runtime_dependencies-0-informational.svg)](./package.json)
+
 Open-source citation, bibliographic, and claim-grounding verification engine for AI research agents, academic manuscripts, and technical writing — extracted from [BINTEX](https://bintex.life).
 
 Zero runtime dependencies. Node.js 20+. Runs as a **TypeScript SDK**, **CLI**, **MCP server**, and **reusable GitHub Action**, with native **[Exa](https://exa.ai) Search & Contents** as the default web grounding backend alongside **CrossRef**, **OpenAlex**, and **PubMed**.
@@ -13,7 +18,7 @@ LLMs and deep-research agents routinely fabricate DOIs, shift publication years,
 `bintex-verify` checks both layers — and **fails closed**:
 
 1. **Tier 1 — Authoritative Bibliographic & Web Existence Audit**
-   - Verifies DOIs against CrossRef + OpenAlex (and the `doi.org` handle registry) and PMIDs against NCBI PubMed.
+   - Verifies DOIs, **arXiv IDs** (normalized automatically to DataCite `10.48550/arXiv.<id>`), and PMIDs against CrossRef, OpenAlex, `doi.org` handles, and NCBI PubMed.
    - If a supplied DOI or PMID returns 404, automatically runs a title/author bibliographic search so a mistyped identifier is distinguished from a hallucinated paper and returned with a **1-click canonical fix**.
    - Flags `verified`, `minor_inconsistency` (e.g. year ±1, journal alias, author ordering), `major_inconsistency` (fabricated paper, wrong DOI, year off ≥2, mismatched authors), or `unverifiable` (upstream timeout — never falsely accuses on network outage).
    - Verifies web citations and extracts clean page text via **Exa Contents** (default when `EXA_API_KEY` is set) with direct HTTP fallback.
@@ -33,11 +38,16 @@ LLMs and deep-research agents routinely fabricate DOIs, shift publication years,
 Requires Node.js 20 or newer. Zero runtime dependencies.
 
 ```bash
+# Install directly from GitHub (builds automatically via npm prepare)
+npm install github:ahrufcodes/bintex-verify
+
+# Or clone and run locally
 git clone https://github.com/ahrufcodes/bintex-verify.git
 cd bintex-verify
 npm install
-npm test        # build + full offline unit test suite
+npm test        # build + 29 offline unit tests
 npm run demo    # run offline audit demo on examples/sample-manuscript.md
+npm run bench   # run 20-case citation audit benchmark (or npm run bench:live)
 ```
 
 ### 1. CLI
@@ -124,7 +134,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: ahrufcodes/bintex-verify@main
+      - uses: ahrufcodes/bintex-verify@v0.1.0
         with:
           file: paper/main.tex
           bib: paper/references.bib
@@ -137,10 +147,23 @@ jobs:
 
 ## Native Web Search Provider: Exa
 
-`bintex-verify` uses **[Exa](https://exa.ai)** (`POST /search` and `POST /contents`) as its default web grounding and content extraction provider when `EXA_API_KEY` is configured:
+`bintex-verify` uses **[Exa](https://exa.ai)** (`POST /search` and `POST /contents`) as its default web grounding and content extraction provider when `EXA_API_KEY` is configured — see the full **[Exa Integration Guide](./docs/EXA_INTEGRATION.md)**:
 - Hydrates clean verbatim page text for cited web URLs and bot-protected pages so Tier 2 verification has real source text to check against.
 - Powers `groundClaimWithExa` / `bintex-verify ground` / MCP `ground_claim` with extractive highlights and numbered source passages.
 - Scholarly metadata checks (CrossRef, OpenAlex, PubMed) and direct HTTP URL checks continue to work with zero API keys when `EXA_API_KEY` is unset.
+
+---
+
+## Diagnostic Benchmark (`bintex-citation-audit-bench-v1`)
+
+Measured live against CrossRef, OpenAlex, and NCBI PubMed (`npm run bench:live`, 9.87 s total across 20 cases — full details in [`benchmarks/README.md`](./benchmarks/README.md)):
+
+| Category | Passed | Total | What it tests |
+| --- | ---: | ---: | --- |
+| `clean_real` | 6 | 6 | Landmark arXiv, PubMed, and CrossRef citations (0 false positives) |
+| `minor_drift` | 3 | 3 | Year ±1, reordered first author, wrong venue |
+| `major_corruption` | 5 | 5 | Broken DOIs with canonical recovery, year off ≥2, wrong authors, DOI→wrong-paper swap |
+| `fabricated` | 6 | 6 | Plausible LLM-hallucinated papers, fake DOIs/PMIDs/arXiv IDs |
 
 ---
 

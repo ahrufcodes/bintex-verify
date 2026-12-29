@@ -99,11 +99,14 @@ function scoreEvidenceStrength(
   return { strength: "unverified", trustScore: 10 };
 }
 
-/** The DOI inside a doi.org / dx.doi.org URL or doi: string, or null. */
+/** The DOI inside a doi.org / dx.doi.org URL, doi: string, or arXiv URL/ID, or null. */
 export function extractDoi(url: string | undefined | null): string | null {
   if (!url) return null;
   const m = url.match(/(?:doi\.org\/|doi:)(10\.\d{4,9}\/[^\s"#?]+)/i);
-  return m ? m[1].replace(/[.,;)]+$/, "") : null;
+  if (m) return m[1].replace(/[.,;)]+$/, "");
+  const arxiv = url.match(/arxiv\.org\/(?:abs|pdf)\/(\d{4}\.\d{4,5})(?:v\d+)?/i);
+  if (arxiv) return `10.48550/arXiv.${arxiv[1]}`;
+  return null;
 }
 
 async function doiExists(doi: string): Promise<boolean> {

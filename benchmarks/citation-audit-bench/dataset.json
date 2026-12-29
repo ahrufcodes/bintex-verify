@@ -1,0 +1,155 @@
+{
+  "name": "bintex-citation-audit-bench-v1",
+  "version": "1.0.0",
+  "description": "20-case citation verification benchmark covering clean landmark papers, subtle metadata drift, broken/mismatched DOIs with canonical recovery, and fabricated LLM citations.",
+  "cases": [
+    {
+      "id": "clean-01-transformer-arxiv",
+      "category": "clean_real",
+      "rawText": "[1] Vaswani, A., Shazeer, N., & Parmar, N. (2017). Attention Is All You Need. arXiv:1706.03762",
+      "expectedStatus": "verified",
+      "expectCanonical": true
+    },
+    {
+      "id": "clean-02-alphafold-pmid",
+      "category": "clean_real",
+      "rawText": "[2] Jumper, J., Evans, R., & Pritzel, A. (2021). Highly accurate protein structure prediction with AlphaFold. Nature. PMID: 34265844",
+      "expectedStatus": "verified",
+      "expectCanonical": true
+    },
+    {
+      "id": "clean-03-resnet-doi",
+      "category": "clean_real",
+      "rawText": "[3] He, K., Zhang, X., Ren, S., & Sun, J. (2016). Deep Residual Learning for Image Recognition. CVPR. https://doi.org/10.1109/CVPR.2016.90",
+      "expectedStatus": "verified",
+      "expectCanonical": true
+    },
+    {
+      "id": "clean-04-bert-doi",
+      "category": "clean_real",
+      "rawText": "[4] Devlin, J., Chang, M., Lee, K., & Toutanova, K. (2019). BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding. https://doi.org/10.18653/v1/N19-1423",
+      "expectedStatus": "verified",
+      "expectCanonical": true
+    },
+    {
+      "id": "clean-05-gpt3-arxiv",
+      "category": "clean_real",
+      "rawText": "[5] Brown, T., Mann, B., & Ryder, N. (2020). Language Models are Few-Shot Learners. arXiv:2005.14165",
+      "expectedStatus": "verified",
+      "expectCanonical": true
+    },
+    {
+      "id": "clean-06-rag-arxiv",
+      "category": "clean_real",
+      "rawText": "[6] Lewis, P., Perez, E., & Piktus, A. (2020). Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks. arXiv:2005.11401",
+      "expectedStatus": "verified",
+      "expectCanonical": true
+    },
+    {
+      "id": "minor-01-year-off-by-one",
+      "category": "minor_drift",
+      "rawText": "[7] Jumper, J., Evans, R., & Pritzel, A. (2022). Highly accurate protein structure prediction with AlphaFold. Nature. PMID: 34265844",
+      "expectedStatus": "minor_inconsistency",
+      "expectCanonical": true,
+      "expectedDiscrepancyField": "year"
+    },
+    {
+      "id": "minor-02-reordered-first-author",
+      "category": "minor_drift",
+      "rawText": "[8] Zhang, X., He, K., Ren, S., & Sun, J. (2016). Deep Residual Learning for Image Recognition. CVPR. https://doi.org/10.1109/CVPR.2016.90",
+      "expectedStatus": "minor_inconsistency",
+      "expectCanonical": true,
+      "expectedDiscrepancyField": "authors"
+    },
+    {
+      "id": "minor-03-wrong-venue",
+      "category": "minor_drift",
+      "rawText": "[9] Devlin, J., Chang, M., Lee, K., & Toutanova, K. (2019). BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding. Journal of Quantum Chemistry. https://doi.org/10.18653/v1/N19-1423",
+      "expectedStatus": "minor_inconsistency",
+      "expectCanonical": true,
+      "expectedDiscrepancyField": "journal"
+    },
+    {
+      "id": "major-01-broken-doi-recovery",
+      "category": "major_corruption",
+      "rawText": "[10] Vaswani, A., Shazeer, N., & Parmar, N. (2017). Attention Is All You Need. NeurIPS. https://doi.org/10.9999/fake.transformer.2017",
+      "expectedStatus": "major_inconsistency",
+      "expectCanonical": true,
+      "expectedDiscrepancyField": "doi"
+    },
+    {
+      "id": "major-02-year-off-by-four",
+      "category": "major_corruption",
+      "rawText": "[11] Vaswani, A., Shazeer, N., & Parmar, N. (2021). Attention Is All You Need. arXiv:1706.03762",
+      "expectedStatus": "major_inconsistency",
+      "expectCanonical": true,
+      "expectedDiscrepancyField": "year"
+    },
+    {
+      "id": "major-03-wrong-author-list",
+      "category": "major_corruption",
+      "rawText": "[12] Fictional, Z., & Nobody, Q. (2021). Highly accurate protein structure prediction with AlphaFold. Nature. PMID: 34265844",
+      "expectedStatus": "major_inconsistency",
+      "expectCanonical": true,
+      "expectedDiscrepancyField": "authors"
+    },
+    {
+      "id": "major-04-resnet-broken-doi-recovery",
+      "category": "major_corruption",
+      "rawText": "[13] He, K., Zhang, X., Ren, S., & Sun, J. (2016). Deep Residual Learning for Image Recognition. CVPR. https://doi.org/10.9999/resnet.broken.doi",
+      "expectedStatus": "major_inconsistency",
+      "expectCanonical": true,
+      "expectedDiscrepancyField": "doi"
+    },
+    {
+      "id": "major-05-doi-points-to-different-paper",
+      "category": "major_corruption",
+      "rawText": "[14] Lewis, P., Perez, E., & Piktus, A. (2020). Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks. NeurIPS. https://doi.org/10.1038/s41586-021-03819-2",
+      "expectedStatus": "major_inconsistency",
+      "expectCanonical": true,
+      "expectedDiscrepancyField": "title"
+    },
+    {
+      "id": "fab-01-quantum-protein-attention",
+      "category": "fabricated",
+      "rawText": "[15] Vance, K., & Thorne, M. (2025). Quantum-Entangled Sparse Attention for Zero-Shot Protein Synthesis. NeurIPS.",
+      "expectedStatus": "major_inconsistency",
+      "expectCanonical": false
+    },
+    {
+      "id": "fab-02-fake-crispr-pmid",
+      "category": "fabricated",
+      "rawText": "[16] Sterling, R., & Chen, L. (2024). CRISPR-Cas19 Telemetric Reversal of Cellular Senescence in Primates. Nature Medicine. PMID: 99999999",
+      "expectedStatus": "major_inconsistency",
+      "expectCanonical": false
+    },
+    {
+      "id": "fab-03-fake-hyperbolic-doi",
+      "category": "fabricated",
+      "rawText": "[17] Moreau, E., & Patel, J. K. (2025). Recursive Hyperbolic Diffusion Transformers for Real-Time Theorem Proving. ICLR. https://doi.org/10.9999/iclr.2025.88421",
+      "expectedStatus": "major_inconsistency",
+      "expectCanonical": false
+    },
+    {
+      "id": "fab-04-fake-economics",
+      "category": "fabricated",
+      "rawText": "[18] Holloway, D., & Lindqvist, S. (2024). Algorithmic Sovereign Debt Restructuring Under Decentralized Central Bank Ledgers. Quarterly Journal of Economics.",
+      "expectedStatus": "major_inconsistency",
+      "expectCanonical": false
+    },
+    {
+      "id": "fab-05-fake-clinical-trial",
+      "category": "fabricated",
+      "rawText": "[19] Morales, A., & Subramanian, P. (2025). Phase IV Double-Blind Trial of NeuroRegen-X9 in Sporadic Amyotrophic Lateral Sclerosis. NEJM.",
+      "expectedStatus": "major_inconsistency",
+      "expectCanonical": false
+    },
+    {
+      "id": "fab-06-fake-photonic-arxiv",
+      "category": "fabricated",
+      "rawText": "[20] Takahashi, H., & Okafor, N. (2026). Sub-Millisecond Photonic KV-Cache Compression on Wafer-Scale Clusters. arXiv:9912.99999",
+      "expectedStatus": "major_inconsistency",
+      "expectCanonical": false
+    }
+  ]
+}

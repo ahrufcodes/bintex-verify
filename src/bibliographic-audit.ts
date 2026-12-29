@@ -115,11 +115,22 @@ const KNOWN_VENUE_ALIASES: Array<[RegExp, string]> = [
 // Pure extraction, normalization & scoring helpers
 // ============================================================================
 
+export function extractArxivIdFromText(text: string | undefined | null): string | null {
+  if (!text) return null;
+  const urlMatch = text.match(/arxiv\.org\/(?:abs|pdf)\/(\d{4}\.\d{4,5})(?:v\d+)?/i);
+  if (urlMatch) return urlMatch[1];
+  const explicitMatch = text.match(/\barxiv[:\s]+(\d{4}\.\d{4,5})(?:v\d+)?\b/i);
+  if (explicitMatch) return explicitMatch[1];
+  return null;
+}
+
 export function extractDoiFromText(text: string | undefined | null): string | null {
   if (!text) return null;
   const m = text.match(/(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)?(10\.\d{4,9}\/[^\s"<>\]})]+)/i);
-  if (!m) return null;
-  return m[1].replace(/[.,;:'")\]}]+$/, "");
+  if (m) return m[1].replace(/[.,;:'")\]}]+$/, "");
+  const arxivId = extractArxivIdFromText(text);
+  if (arxivId) return `10.48550/arXiv.${arxivId}`;
+  return null;
 }
 
 export function extractPmidFromText(text: string | undefined | null): string | null {
@@ -262,8 +273,9 @@ export function parseReferenceString(raw: string): Omit<BibliographicAuditInput,
   const url = extractUrlFromText(trimmed) ?? undefined;
 
   let body = trimmed.replace(/^(?:\[\d+\]|\d+[.)])\s*/, "").trim();
+  // Strip trailing URL / DOI / PMID / arXiv tokens so title/journal parsing stays clean
   body = body
-    .replace(/\b(?:https?:\/\/\S+|doi:\s*\S+|PMID[:\s#]*\d+)\b/gi, "")
+    .replace(/\b(?:https?:\/\/\S+|doi:\s*\S+|PMID[:\s#]*\d+|arXiv[:\s]+\d{4}\.\d{4,5}(?:v\d+)?)\b/gi, "")
     .replace(/\s+/g, " ")
     .trim();
 

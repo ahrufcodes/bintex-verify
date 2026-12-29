@@ -3,8 +3,20 @@ import assert from "node:assert/strict";
 import {
   auditSingleReference,
   compareMetadataToCanonical,
+  extractArxivIdFromText,
+  extractDoiFromText,
   parseReferenceString,
 } from "../dist/bibliographic-audit.js";
+
+test("extractArxivIdFromText and extractDoiFromText normalize arXiv IDs and URLs to DataCite DOIs", () => {
+  assert.equal(extractArxivIdFromText("Vaswani et al. (2017). arXiv:1706.03762v7"), "1706.03762");
+  assert.equal(extractArxivIdFromText("https://arxiv.org/abs/2005.14165"), "2005.14165");
+  assert.equal(extractDoiFromText("arXiv:1706.03762"), "10.48550/arXiv.1706.03762");
+  assert.equal(
+    extractDoiFromText("https://arxiv.org/pdf/2005.11401v4.pdf"),
+    "10.48550/arXiv.2005.11401"
+  );
+});
 
 test("parseReferenceString extracts authors, year, title, journal, DOI, and PMID cleanly", () => {
   const apa = parseReferenceString(

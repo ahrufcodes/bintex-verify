@@ -59,10 +59,13 @@
     "README.md"
   ],
   "scripts": {
+    "prepare": "npm run build",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test test/*.test.mjs",
     "demo": "npm run build && node examples/audit-demo.mjs",
+    "bench": "npm run build && node benchmarks/run-benchmark.mjs",
+    "bench:live": "npm run build && node benchmarks/run-benchmark.mjs --live",
     "clean": "rm -rf dist"
   },
   "devDependencies": {

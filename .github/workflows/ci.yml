@@ -31,3 +31,6 @@ jobs:
 
       - name: Run offline demo
         run: npm run demo
+
+      - name: Run citation benchmark (offline fixture)
+        run: npm run bench
