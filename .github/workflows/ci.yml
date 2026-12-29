@@ -34,3 +34,6 @@ jobs:
 
       - name: Run citation benchmark (offline fixture)
         run: npm run bench
+
+      - name: Run deep-research leaderboard harness (demo fixture)
+        run: npm run leaderboard:demo

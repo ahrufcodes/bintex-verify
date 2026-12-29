@@ -15,3 +15,4 @@ export * from "./source-provenance.js";
 export * from "./document-parsers.js";
 export * from "./exa.js";
 export * from "./llm-judge.js";
+export * from "./leaderboard.js";

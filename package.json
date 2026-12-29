@@ -66,6 +66,8 @@
     "demo": "npm run build && node examples/audit-demo.mjs",
     "bench": "npm run build && node benchmarks/run-benchmark.mjs",
     "bench:live": "npm run build && node benchmarks/run-benchmark.mjs --live",
+    "leaderboard": "npm run build && node benchmarks/deep-research-leaderboard/run-leaderboard.mjs",
+    "leaderboard:demo": "npm run build && node benchmarks/deep-research-leaderboard/run-leaderboard.mjs --demo --print-summary",
     "clean": "rm -rf dist"
   },
   "devDependencies": {

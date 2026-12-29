@@ -165,6 +165,14 @@ Measured live against CrossRef, OpenAlex, and NCBI PubMed (`npm run bench:live`,
 | `major_corruption` | 5 | 5 | Broken DOIs with canonical recovery, year off ≥2, wrong authors, DOI→wrong-paper swap |
 | `fabricated` | 6 | 6 | Plausible LLM-hallucinated papers, fake DOIs/PMIDs/arXiv IDs |
 
+### Multi-Agent Deep-Research Leaderboard
+
+Compare citation fabrication, metadata drift, and orphan-citation rates across research agents (ChatGPT Deep Research, Perplexity, Gemini Deep Research, Claude Research, BINTEX, and open agents) on the same 10 standardized prompts:
+
+- Prompts & protocol: [`benchmarks/deep-research-leaderboard/LEADERBOARD.md`](./benchmarks/deep-research-leaderboard/LEADERBOARD.md)
+- Test the scoring pipeline locally: `npm run leaderboard:demo`
+- Audit real saved reports (with optional `EXA_API_KEY`): `npm run leaderboard -- --write --print-summary`
+
 ---
 
 ## Modules
@@ -181,6 +189,7 @@ Measured live against CrossRef, OpenAlex, and NCBI PubMed (`npm run bench:live`,
 | `src/evidence-confidence.ts` | Scale-invariant centrality-weighted `ec-2.2.0` confidence scorer |
 | `src/document-parsers.ts` | BibTeX (`.bib`) and LaTeX (`.tex`) manuscript normalizers |
 | `src/llm-judge.ts` | Optional OpenAI-compatible entailment judge (OpenAI, DeepSeek, Ollama, OpenRouter, etc.) |
+| `src/leaderboard.ts` | Multi-agent citation integrity scoring, ranking, and Markdown leaderboard generator |
 | `src/cli.ts` / `src/mcp-server.ts` | Zero-dependency CLI and stdio JSON-RPC 2.0 MCP server |
 
 ---

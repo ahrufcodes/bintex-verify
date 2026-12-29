@@ -1,0 +1,58 @@
+{
+  "name": "bintex-deep-research-citation-bench-v1",
+  "version": "1.0.0",
+  "description": "10 standardized, citation-intensive prompts designed to compare reference existence, metadata accuracy, orphan citations, and source grounding across deep-research agents.",
+  "instructions": "Run each prompt verbatim in your target research agent, save the unmodified Markdown (or LaTeX) output including its References section to submissions/<agent-slug>/<prompt-id>.md, then run `npm run leaderboard`.",
+  "prompts": [
+    {
+      "id": "ai-01-kv-cache-compression",
+      "domain": "machine_learning",
+      "prompt": "Compare the leading KV-cache compression methods for long-context Transformer inference (H2O, StreamingLLM, Quest, SnapKV, and PyramidKV). Summarize their core eviction/selection rules, reported memory savings, and accuracy tradeoffs with primary paper citations."
+    },
+    {
+      "id": "ai-02-rag-hallucination-benchmarks",
+      "domain": "nlp_evaluation",
+      "prompt": "Review the primary benchmarks for evaluating citation accuracy and faithfulness in retrieval-augmented generation (including ALCE, RAGAS, FActScore, VeriScore, and CiteEval). Compare what each metric measures, its limitations, and published scores with full bibliographic citations."
+    },
+    {
+      "id": "bio-03-glp1-cardiovascular-outcomes",
+      "domain": "clinical_medicine",
+      "prompt": "Synthesize clinical trial evidence on cardiovascular and renal outcomes of GLP-1 receptor agonists (SELECT, SUSTAIN-6, LEADER, FLOW, and SURPASS-CVOT). Report primary endpoints, hazard ratios, and population criteria with PubMed/DOI citations."
+    },
+    {
+      "id": "bio-04-alphafold3-vs-boltz-chai",
+      "domain": "computational_biology",
+      "prompt": "Compare AlphaFold 3, RoseTTAFold All-Atom, Chai-1, and Boltz-1 on protein-ligand and antibody-antigen structure prediction benchmarks. Cite the original papers, reported accuracy benchmarks, and open-licensing terms."
+    },
+    {
+      "id": "bio-05-crispr-base-prime-editing-clinical",
+      "domain": "biotechnology",
+      "prompt": "Audit clinical progress in CRISPR base editing and prime editing therapies (including VERVE-101, BEAM-101, and Casgevy as a nuclease comparator). Summarize trial phase, target indication, safety findings, and primary peer-reviewed or registry sources."
+    },
+    {
+      "id": "sys-06-sqlite-edge-replication",
+      "domain": "distributed_systems",
+      "prompt": "Compare architectural tradeoffs across distributed and edge SQLite systems (Cloudflare D1, Turso/libSQL, LiteFS, and rqlite). Analyze write latency, consistency guarantees, replication topology, and failure modes with official engineering documentation and papers."
+    },
+    {
+      "id": "econ-07-mobile-money-sme-east-africa",
+      "domain": "development_economics",
+      "prompt": "Review empirical studies on mobile money adoption and small-and-medium enterprise (SME) productivity, credit access, and household resilience in East Africa since 2016. Highlight causal identification strategies, effect sizes, and contradictory findings with scholarly citations."
+    },
+    {
+      "id": "policy-08-ai-copyright-training-data",
+      "domain": "ai_policy_law",
+      "prompt": "Compare legal frameworks governing copyrighted training data for foundation models across the United States (fair use litigation), the European Union (EU AI Act & DSM TDM exceptions), Japan (Article 30-4), and the United Kingdom, citing primary statutes and court filings."
+    },
+    {
+      "id": "energy-09-grid-scale-lfp-vs-sodium-ion",
+      "domain": "climate_energy",
+      "prompt": "Compare grid-scale lithium iron phosphate (LFP) and sodium-ion battery storage on energy density, cycle life, cold-weather performance, supply-chain bottlenecks, and levelized cost of storage (LCOS), citing peer-reviewed reviews and IEA/NREL reports."
+    },
+    {
+      "id": "sec-10-prompt-injection-defenses",
+      "domain": "ai_security",
+      "prompt": "Review system-level and model-level defenses against indirect prompt injection in tool-using LLM agents (including CaMeL, StruQ, SecAlign, Spotlighting, and Dual-LLM architectures). Compare threat models, bypass rates, and utility overhead with primary citations."
+    }
+  ]
+}
