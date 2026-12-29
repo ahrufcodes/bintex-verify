@@ -7,7 +7,7 @@
   "homepage": "https://bintex.life",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ahrufcodes/bintex-verify.git"
+    "url": "git+https://github.com/ahrufcodes/bintex-verify.git"
   },
   "bugs": {
     "url": "https://github.com/ahrufcodes/bintex-verify/issues"
@@ -47,8 +47,8 @@
     }
   },
   "bin": {
-    "bintex-verify": "./bin/bintex-verify.mjs",
-    "bintex-verify-mcp": "./bin/bintex-verify-mcp.mjs"
+    "bintex-verify": "bin/bintex-verify.mjs",
+    "bintex-verify-mcp": "bin/bintex-verify-mcp.mjs"
   },
   "files": [
     "dist",

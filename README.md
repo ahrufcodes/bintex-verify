@@ -1,6 +1,7 @@
 # bintex-verify
 
 [![CI](https://github.com/ahrufcodes/bintex-verify/actions/workflows/ci.yml/badge.svg)](https://github.com/ahrufcodes/bintex-verify/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/bintex-verify.svg)](https://www.npmjs.com/package/bintex-verify)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Node >=20](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](./package.json)
 [![Zero Runtime Dependencies](https://img.shields.io/badge/runtime_dependencies-0-informational.svg)](./package.json)
@@ -38,14 +39,17 @@ LLMs and deep-research agents routinely fabricate DOIs, shift publication years,
 Requires Node.js 20 or newer. Zero runtime dependencies.
 
 ```bash
-# Install directly from GitHub (builds automatically via npm prepare)
-npm install github:ahrufcodes/bintex-verify
+# Install from npm (zero runtime dependencies)
+npm install bintex-verify
 
-# Or clone and run locally
+# Or run directly without cloning
+npx bintex-verify check paper.md
+
+# Or clone and run tests + benchmarks locally
 git clone https://github.com/ahrufcodes/bintex-verify.git
 cd bintex-verify
 npm install
-npm test        # build + 29 offline unit tests
+npm test        # build + 31 offline unit tests
 npm run demo    # run offline audit demo on examples/sample-manuscript.md
 npm run bench   # run 20-case citation audit benchmark (or npm run bench:live)
 ```
@@ -74,8 +78,8 @@ Add `bintex-verify` as a stdio MCP server so coding and research agents can audi
 {
   "mcpServers": {
     "bintex-verify": {
-      "command": "node",
-      "args": ["/path/to/bintex-verify/bin/bintex-verify-mcp.mjs"],
+      "command": "npx",
+      "args": ["-y", "-p", "bintex-verify", "bintex-verify-mcp"],
       "env": {
         "EXA_API_KEY": "your_exa_api_key"
       }
