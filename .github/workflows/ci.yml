@@ -37,3 +37,16 @@ jobs:
 
       - name: Run deep-research leaderboard harness (demo fixture)
         run: npm run leaderboard:demo
+
+  test-action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify reusable composite GitHub Action runs end-to-end
+        uses: ./
+        with:
+          file: examples/sample-paper.tex
+          bib: examples/sample-refs.bib
+          fail-on-major: "false"
+          fail-on-orphan: "false"
