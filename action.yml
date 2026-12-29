@@ -1,0 +1,65 @@
+name: "bintex-verify Citation Audit"
+description: "Audit Markdown, LaTeX, and BibTeX manuscripts for hallucinated DOIs/PMIDs, metadata drift, orphan citations, and source grounding."
+author: "Ahmad Rufai Yusuf"
+branding:
+  icon: "check-circle"
+  color: "blue"
+
+inputs:
+  file:
+    description: "Path to the Markdown (.md), LaTeX (.tex), BibTeX (.bib), or text manuscript to verify."
+    required: true
+  bib:
+    description: "Optional path to a .bib file when auditing a .tex manuscript."
+    required: false
+    default: ""
+  exa-api-key:
+    description: "Optional Exa API key for live web source verification and content extraction."
+    required: false
+    default: ""
+  fail-on-major:
+    description: "Fail the workflow if any major reference discrepancy is detected."
+    required: false
+    default: "true"
+  fail-on-orphan:
+    description: "Fail the workflow if any inline citation has no matching bibliography entry."
+    required: false
+    default: "true"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+
+    - name: Build bintex-verify
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: npm ci && npm run build
+
+    - name: Run citation verification
+      shell: bash
+      env:
+        EXA_API_KEY: ${{ inputs.exa-api-key }}
+      run: |
+        ARGS=(check "${{ inputs.file }}" --markdown)
+        if [ -n "${{ inputs.bib }}" ]; then
+          ARGS+=(--bib "${{ inputs.bib }}")
+        fi
+        if [ "${{ inputs.fail-on-major }}" = "true" ]; then
+          ARGS+=(--fail-on-major)
+        fi
+        if [ "${{ inputs.fail-on-orphan }}" = "true" ]; then
+          ARGS+=(--fail-on-orphan)
+        fi
+        set +e
+        OUTPUT=$(node "${{ github.action_path }}/bin/bintex-verify.mjs" "${ARGS[@]}")
+        EXIT_CODE=$?
+        set -e
+        echo "$OUTPUT"
+        if [ -n "$GITHUB_STEP_SUMMARY" ]; then
+          echo "$OUTPUT" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit $EXIT_CODE

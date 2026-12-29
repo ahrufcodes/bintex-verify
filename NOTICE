@@ -1,0 +1,25 @@
+bintex-verify
+Copyright 2026 Ahmad Rufai Yusuf
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Governance and separation from BINTEX Cloud
+-------------------------------------------
+bintex-verify is an independent open-source verification engine licensed
+irrevocably under Apache-2.0. Anyone may use, modify, integrate, and
+redistribute it under those terms.
+
+The author also builds BINTEX (https://bintex.life), a hosted AI research
+workspace. bintex-verify contains none of BINTEX's hosted application UI,
+billing, authentication, cloud infrastructure, or user data. The core
+bibliographic audit, citation verification, evidence matching, and confidence
+scoring routines are standalone ports released here for open research,
+agent tooling, and reproducible auditing.
+
+Scope
+-----
+bintex-verify performs authoritative bibliographic checks (CrossRef, OpenAlex,
+PubMed), live web grounding (via Exa Search & Contents or direct HTTP),
+deterministic verbatim-quote provenance checks, and scale-invariant evidence
+confidence scoring. Automated checks do not replace human peer review for
+high-stakes medical, legal, or scientific decisions.

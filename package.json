@@ -1,0 +1,72 @@
+{
+  "name": "bintex-verify",
+  "version": "0.1.0",
+  "description": "Open-source citation, bibliographic, and claim-grounding verification engine with native Exa Search & Contents support, CLI, MCP server, and GitHub Action.",
+  "license": "Apache-2.0",
+  "author": "Ahmad Rufai Yusuf",
+  "homepage": "https://bintex.life",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ahrufcodes/bintex-verify.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ahrufcodes/bintex-verify/issues"
+  },
+  "keywords": [
+    "citation-verification",
+    "fact-checking",
+    "hallucination-detection",
+    "bibliographic-audit",
+    "exa",
+    "mcp",
+    "ai-research",
+    "crossref",
+    "openalex",
+    "pubmed",
+    "latex",
+    "bibtex"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./exa": {
+      "types": "./dist/exa.d.ts",
+      "import": "./dist/exa.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp-server.d.ts",
+      "import": "./dist/mcp-server.js"
+    }
+  },
+  "bin": {
+    "bintex-verify": "./bin/bintex-verify.mjs",
+    "bintex-verify-mcp": "./bin/bintex-verify-mcp.mjs"
+  },
+  "files": [
+    "dist",
+    "bin",
+    "action.yml",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "demo": "npm run build && node examples/audit-demo.mjs",
+    "clean": "rm -rf dist"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}
