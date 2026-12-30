@@ -1,7 +1,7 @@
 {
   "name": "bintex-verify",
-  "version": "0.1.0",
-  "description": "Open-source citation, bibliographic, and claim-grounding verification engine with native Exa Search & Contents support, CLI, MCP server, and GitHub Action.",
+  "version": "0.2.0",
+  "description": "Open-source citation, paper/journal integrity, statistical forensics, and claim-grounding verification engine with native Exa Search & Contents support, CLI, MCP server, and GitHub Action.",
   "license": "Apache-2.0",
   "author": "Ahmad Rufai Yusuf",
   "homepage": "https://bintex.life",
@@ -24,7 +24,12 @@
     "openalex",
     "pubmed",
     "latex",
-    "bibtex"
+    "bibtex",
+    "research-integrity",
+    "retraction-check",
+    "statcheck",
+    "grim",
+    "paper-mill"
   ],
   "type": "module",
   "engines": {

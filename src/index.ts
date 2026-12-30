@@ -16,3 +16,7 @@ export * from "./document-parsers.js";
 export * from "./exa.js";
 export * from "./llm-judge.js";
 export * from "./leaderboard.js";
+export * from "./statistical-forensics.js";
+export * from "./integrity-fingerprints.js";
+export * from "./journal-audit.js";
+export * from "./paper-integrity.js";

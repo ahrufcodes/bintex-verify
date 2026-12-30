@@ -4,23 +4,29 @@ import { auditSingleReference } from "./bibliographic-audit.js";
 import { runCitationCheck, type CitationCheckReport } from "./citation-checker.js";
 import { bibTeXToStructuredCitations, normalizeLatexDocument } from "./document-parsers.js";
 import { groundClaimWithExa, type ExaSearchCategory } from "./exa.js";
+import { auditJournal, type JournalAuditResult } from "./journal-audit.js";
 import { createOpenAICompatibleJudge } from "./llm-judge.js";
+import { auditPaperIntegrity, type PaperIntegrityDossier } from "./paper-integrity.js";
+import { checkGrim } from "./statistical-forensics.js";
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 
-const HELP_TEXT = `bintex-verify v${VERSION} — Open-source citation, bibliographic, and claim-grounding verifier
+const HELP_TEXT = `bintex-verify v${VERSION} — Open-source citation, paper integrity, and claim-grounding verifier
 
 Usage:
-  bintex-verify check <file> [options]     Audit a Markdown, LaTeX (.tex), BibTeX (.bib), or text manuscript
-  bintex-verify ref "<citation>" [options] Audit a single citation string, DOI, PMID, or URL
-  bintex-verify ground "<claim>" [options] Ground a claim via Exa Search & Contents (requires EXA_API_KEY)
+  bintex-verify check <file> [options]       Audit a Markdown, LaTeX (.tex), BibTeX (.bib), or text manuscript
+  bintex-verify paper <doi|arxiv|pmid|text>  Run a Paper Integrity Dossier (retractions, cited retractions, PubPeer/Exa, statcheck, fingerprints)
+  bintex-verify journal "<name|ISSN>"        Run a Journal Health Profile (retraction rate, volume spikes, DOAJ indexing)
+  bintex-verify ref "<citation>" [options]   Audit a single citation string, DOI, PMID, or URL
+  bintex-verify ground "<claim>" [options]   Ground a claim via Exa Search & Contents (requires EXA_API_KEY)
+  bintex-verify grim <mean> <N> [items]      Run a deterministic GRIM granularity check on an integer-scale mean
 
 Check options:
   --bib <file>          Attach a BibTeX (.bib) file when auditing a .tex manuscript
   --json                Output machine-readable JSON
   --markdown            Output a Markdown report (ideal for PR comments / GitHub Job Summaries)
   --no-claims           Skip Tier 2 claim checks (run Tier 1 reference audit only)
-  --no-exa              Disable Exa Contents lookup even if EXA_API_KEY is set
+  --no-exa              Disable Exa Search/Contents even if EXA_API_KEY is set
   --llm                 Enable OpenAI-compatible LLM entailment judging (uses LLM_API_KEY / OPENAI_API_KEY)
   --fail-on-major       Exit with code 2 if any major reference discrepancy is detected
   --fail-on-minor       Exit with code 2 if any major or minor reference discrepancy is detected
@@ -28,13 +34,19 @@ Check options:
   --max-refs <n>        Maximum references to audit (default: 25)
   --max-claims <n>      Maximum cited claims to audit (default: 20)
 
+Paper options:
+  --text <file>         Attach local manuscript/extracted text for full-text statcheck & fingerprint scans
+  --fail-on-retracted   Exit with code 2 if the paper itself is retracted
+  --fail-on-high        Exit with code 2 if overallAttention is retracted or high_attention
+  --markdown / --json   Output formatted Markdown dossier or JSON
+
 Ground options:
   --limit <n>           Number of Exa sources to retrieve (default: 5)
   --category <name>     Exa category (e.g. "research paper", "news", "company", "github", "pdf")
   --json                Output machine-readable JSON
 
 Environment variables:
-  EXA_API_KEY           Enables native Exa Search & Contents web grounding (default web provider)
+  EXA_API_KEY           Enables native Exa Search & Contents web grounding + PubPeer/Retraction Watch lookup
   OPENALEX_API_KEY      Optional higher rate limits for OpenAlex
   LLM_API_KEY           Optional OpenAI-compatible API key for Tier 2 entailment (--llm)
   LLM_BASE_URL          Optional OpenAI-compatible base URL (e.g. http://localhost:11434/v1)
@@ -61,7 +73,7 @@ function parseArgs(argv: string[]) {
     const clean = token.replace(/^--?/, "");
     const next = argv[i + 1];
     if (
-      ["bib", "max-refs", "max-claims", "limit", "category"].includes(clean) &&
+      ["bib", "text", "max-refs", "max-claims", "limit", "category"].includes(clean) &&
       next &&
       !next.startsWith("-")
     ) {
@@ -176,6 +188,84 @@ function formatReportTerminal(report: CitationCheckReport, sourceLabel: string):
   return lines.join("\n") + "\n";
 }
 
+export function formatPaperDossierMarkdown(dossier: PaperIntegrityDossier): string {
+  if (!dossier.paper) {
+    return `## Paper Integrity Dossier — Not Found\n\nNo indexed record matched \`${dossier.query}\`.\n`;
+  }
+  const p = dossier.paper;
+  const r = dossier.referenceAudit;
+  const lines: string[] = [
+    `## Paper Integrity Dossier — ${p.title}`,
+    "",
+    `- **Attention level:** \`${dossier.overallAttention.toUpperCase()}\``,
+    `- **Authors:** ${p.authorSummary || "Unknown"}${p.year ? ` (${p.year})` : ""}`,
+    `- **Venue:** ${p.journal || "Unknown"}${p.doi ? ` | **DOI:** \`${p.doi}\`` : ""}${p.pmid ? ` | **PMID:** \`${p.pmid}\`` : ""}`,
+    `- **Retracted in registries:** ${p.isRetracted ? "**YES**" : "No"}`,
+    `- **References audited:** ${r.auditedCount}/${r.totalReferencedWorks} | **Retracted citations:** ${r.retractedReferences.length}`,
+    `- **Statistical checks:** ${dossier.statisticalChecks.totalParsed} parsed (${dossier.statisticalChecks.decisionInconsistent} decision-inconsistent, ${dossier.statisticalChecks.inconsistent} inconsistent)`,
+    `- **Text fingerprints (${dossier.textFingerprints.textCharsInspected} chars):** ${dossier.textFingerprints.torturedPhrases.length} tortured phrases, ${dossier.textFingerprints.llmArtifacts.length} LLM artifacts`,
+    "",
+  ];
+
+  if (dossier.signals.length > 0) {
+    lines.push("### Integrity Signals", "");
+    for (const s of dossier.signals) {
+      lines.push(`- **[${s.severity.toUpperCase()}] \`${s.code}\`** — ${s.summary}`);
+      lines.push(`  - Evidence: ${s.evidence}`);
+      if (s.receiptUrl) lines.push(`  - Receipt: ${s.receiptUrl}`);
+    }
+    lines.push("");
+  } else {
+    lines.push("### Integrity Signals", "", "- No automated integrity anomalies detected across checked registries and text.", "");
+  }
+
+  if (dossier.journalContext?.found && dossier.journalContext.source) {
+    const js = dossier.journalContext.source;
+    const jr = dossier.journalContext.retractions;
+    lines.push(
+      "### Venue Context",
+      "",
+      `- **${js.displayName}** (${js.publisher || "Unknown publisher"}) — ${js.worksCount.toLocaleString("en-US")} indexed works | DOAJ: ${js.isInDoaj ? "Yes" : "No"} | Retracted works: ${jr.retractedWorksCount ?? "n/a"} (${jr.retractionRatePer1000 ?? "n/a"} per 1,000)`,
+      ""
+    );
+  }
+
+  lines.push(`> ${dossier.disclaimer}`, "");
+  return lines.join("\n");
+}
+
+export function formatJournalAuditMarkdown(audit: JournalAuditResult): string {
+  if (!audit.found || !audit.source) {
+    return `## Journal Health Profile — Not Found\n\nNo OpenAlex source matched \`${audit.query}\`.\n`;
+  }
+  const s = audit.source;
+  const r = audit.retractions;
+  const lines: string[] = [
+    `## Journal Health Profile — ${s.displayName}`,
+    "",
+    `- **Publisher:** ${s.publisher || "Unknown"}${s.issnL ? ` | **ISSN-L:** \`${s.issnL}\`` : ""}${s.countryCode ? ` | **Country:** ${s.countryCode}` : ""}`,
+    `- **Indexed works:** ${s.worksCount.toLocaleString("en-US")} | **Citations:** ${s.citedByCount.toLocaleString("en-US")} | **DOAJ:** ${s.isInDoaj ? "Yes" : "No"}`,
+    `- **Retracted works:** ${r.retractedWorksCount ?? "n/a"} (${r.retractionRatePer1000 ?? "n/a"} per 1,000 indexed works)`,
+    "",
+  ];
+  if (audit.volumeTrend.yearly.length > 0) {
+    lines.push("| Year | Indexed Works |", "| ---: | ---: |");
+    for (const y of audit.volumeTrend.yearly) {
+      lines.push(`| ${y.year} | ${y.worksCount.toLocaleString("en-US")} |`);
+    }
+    lines.push("");
+  }
+  if (audit.signals.length > 0) {
+    lines.push("### Signals", "");
+    for (const sig of audit.signals) {
+      lines.push(`- **[${sig.severity.toUpperCase()}] \`${sig.code}\`** — ${sig.summary} (${sig.evidence})`);
+    }
+    lines.push("");
+  }
+  lines.push(`> ${audit.disclaimer}`, "");
+  return lines.join("\n");
+}
+
 export async function runCli(argv: string[]): Promise<number> {
   const { positional, flags } = parseArgs(argv);
 
@@ -190,6 +280,74 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   const command = positional[0];
+
+  if (command === "paper") {
+    const target = positional.slice(1).join(" ").trim();
+    if (!target) {
+      process.stderr.write("Error: provide a DOI, arXiv ID, PMID, paper URL, or title.\n");
+      return 1;
+    }
+    const fullText =
+      typeof flags.text === "string" && fs.existsSync(path.resolve(flags.text))
+        ? fs.readFileSync(path.resolve(flags.text), "utf8")
+        : undefined;
+    const dossier = await auditPaperIntegrity(target, {
+      fullText,
+      useExa: flags["no-exa"] ? false : undefined,
+      maxReferences: flags["max-refs"]
+        ? Math.max(1, Math.min(50, parseInt(String(flags["max-refs"]), 10) || 50))
+        : 50,
+    });
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(dossier, null, 2)}\n`);
+    } else {
+      process.stdout.write(formatPaperDossierMarkdown(dossier));
+    }
+    if (flags["fail-on-retracted"] && dossier.overallAttention === "retracted") return 2;
+    if (
+      flags["fail-on-high"] &&
+      (dossier.overallAttention === "retracted" || dossier.overallAttention === "high_attention")
+    ) {
+      return 2;
+    }
+    return 0;
+  }
+
+  if (command === "journal") {
+    const target = positional.slice(1).join(" ").trim();
+    if (!target) {
+      process.stderr.write("Error: provide a journal name, ISSN, or OpenAlex source ID.\n");
+      return 1;
+    }
+    const result = await auditJournal(target);
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else {
+      process.stdout.write(formatJournalAuditMarkdown(result));
+    }
+    return 0;
+  }
+
+  if (command === "grim") {
+    const meanStr = positional[1];
+    const nStr = positional[2];
+    const itemsStr = positional[3];
+    if (!meanStr || !nStr) {
+      process.stderr.write("Usage: bintex-verify grim <mean> <sampleSize> [items]\n");
+      return 1;
+    }
+    const result = checkGrim(
+      meanStr,
+      parseInt(nStr, 10),
+      itemsStr ? parseInt(itemsStr, 10) : 1
+    );
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else {
+      process.stdout.write(`${result.explanation}\n`);
+    }
+    return result.applicable && result.consistent === false ? 2 : 0;
+  }
 
   if (command === "ref") {
     const raw = positional.slice(1).join(" ").trim();

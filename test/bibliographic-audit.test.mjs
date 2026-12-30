@@ -16,6 +16,19 @@ test("extractArxivIdFromText and extractDoiFromText normalize arXiv IDs and URLs
     extractDoiFromText("https://arxiv.org/pdf/2005.11401v4.pdf"),
     "10.48550/arXiv.2005.11401"
   );
+  // Preserve balanced parentheses in Elsevier PII DOIs while stripping enclosing prose parens
+  assert.equal(
+    extractDoiFromText("10.1016/S0140-6736(97)11096-0"),
+    "10.1016/S0140-6736(97)11096-0"
+  );
+  assert.equal(
+    extractDoiFromText("(https://doi.org/10.1016/S0140-6736(97)11096-0)."),
+    "10.1016/S0140-6736(97)11096-0"
+  );
+  assert.equal(
+    extractDoiFromText("(10.1038/s41586-021-03819-2)"),
+    "10.1038/s41586-021-03819-2"
+  );
 });
 
 test("parseReferenceString extracts authors, year, title, journal, DOI, and PMID cleanly", () => {

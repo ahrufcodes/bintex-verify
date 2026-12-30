@@ -12,11 +12,13 @@ import { normalizeLatexDocument } from "./document-parsers.js";
 import { computeEvidenceConfidence } from "./evidence-confidence.js";
 import { validateEvidenceMatch, type EvidenceSourceInput } from "./evidence-match.js";
 import { groundClaimWithExa, type ExaSearchCategory } from "./exa.js";
+import { auditJournal } from "./journal-audit.js";
+import { auditPaperIntegrity } from "./paper-integrity.js";
 import type { ClaimAuditSummary, ClaimVerdict, Reference } from "./types.js";
 
 const SERVER_INFO = {
   name: "bintex-verify",
-  version: "0.1.0",
+  version: "0.2.0",
 };
 
 const PROTOCOL_VERSION = "2024-11-05";
@@ -149,6 +151,44 @@ export const MCP_TOOLS = [
       required: ["claimAudit", "references"],
     },
   },
+  {
+    name: "audit_paper_integrity",
+    description:
+      "Generate a deterministic-first Paper Integrity Dossier for any DOI, arXiv ID, PMID, OpenAlex ID, or paper text. Checks retraction/correction status, retracted-reference contamination, journal health context, PubPeer/Retraction Watch scrutiny via Exa, exact p-value consistency (Statcheck), and curated tortured phrases / LLM artifacts.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "DOI, arXiv ID/URL, PMID, OpenAlex Work ID, or paper title.",
+        },
+        fullText: {
+          type: "string",
+          description: "Optional full manuscript text for statistical & fingerprint checks.",
+        },
+        useExa: {
+          type: "boolean",
+          description: "Use Exa Search for PubPeer/Retraction Watch lookup when EXA_API_KEY is set (default: true).",
+        },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "audit_journal_integrity",
+    description:
+      "Generate an objective Journal Health Profile from OpenAlex for any journal ISSN, OpenAlex Source ID, or journal name: retraction count & rate per 1,000 works, multi-year volume spike detection, and DOAJ indexing status.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "Journal ISSN (e.g. 0028-0836), OpenAlex Source ID, or journal name.",
+        },
+      },
+      required: ["query"],
+    },
+  },
 ];
 
 export interface JsonRpcRequest {
@@ -256,6 +296,17 @@ export async function handleMcpRequest(
           claimAudit: args.claimAudit as ClaimAuditSummary,
           references: args.references as Reference[],
         });
+      } else if (name === "audit_paper_integrity") {
+        const query = String(args.query || "").trim();
+        if (!query) throw new Error("`query` must be a non-empty DOI, arXiv ID, PMID, or title.");
+        data = await auditPaperIntegrity(query, {
+          fullText: typeof args.fullText === "string" ? args.fullText : undefined,
+          useExa: typeof args.useExa === "boolean" ? args.useExa : undefined,
+        });
+      } else if (name === "audit_journal_integrity") {
+        const query = String(args.query || "").trim();
+        if (!query) throw new Error("`query` must be a non-empty journal ISSN or name.");
+        data = await auditJournal(query);
       } else {
         return {
           jsonrpc: "2.0",

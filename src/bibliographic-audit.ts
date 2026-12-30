@@ -85,7 +85,7 @@ export interface BibliographicAuditOptions {
 }
 
 const DEFAULT_USER_AGENT =
-  "bintex-verify/0.1.0 (https://github.com/ahrufcodes/bintex-verify; mailto:support@bintex.life)";
+  "bintex-verify/0.2.0 (https://github.com/ahrufcodes/bintex-verify; mailto:support@bintex.life)";
 const DEFAULT_MAILTO = "support@bintex.life";
 const LOOKUP_TIMEOUT_MS = 6500;
 const AUDIT_CONCURRENCY = 3;
@@ -126,8 +126,22 @@ export function extractArxivIdFromText(text: string | undefined | null): string 
 
 export function extractDoiFromText(text: string | undefined | null): string | null {
   if (!text) return null;
-  const m = text.match(/(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)?(10\.\d{4,9}\/[^\s"<>\]})]+)/i);
-  if (m) return m[1].replace(/[.,;:'")\]}]+$/, "");
+  const m = text.match(/(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)?(10\.\d{4,9}\/[^\s"<>\]}]+)/i);
+  if (m) {
+    let doi = m[1].replace(/[.,;:'"\]}]+$/, "");
+    // Preserve balanced internal parentheses (e.g. Elsevier PII DOIs like 10.1016/S0140-6736(97)11096-0)
+    // while stripping unmatched enclosing closing parens from prose like "(10.1038/...)".
+    while (doi.endsWith(")")) {
+      const opens = (doi.match(/\(/g) ?? []).length;
+      const closes = (doi.match(/\)/g) ?? []).length;
+      if (closes > opens) {
+        doi = doi.slice(0, -1).replace(/[.,;:'"\]}]+$/, "");
+      } else {
+        break;
+      }
+    }
+    return doi;
+  }
   const arxivId = extractArxivIdFromText(text);
   if (arxivId) return `10.48550/arXiv.${arxivId}`;
   return null;

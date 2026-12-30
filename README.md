@@ -6,9 +6,9 @@
 [![Node >=20](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](./package.json)
 [![Zero Runtime Dependencies](https://img.shields.io/badge/runtime_dependencies-0-informational.svg)](./package.json)
 
-Open-source citation, bibliographic, and claim-grounding verification engine for AI research agents, academic manuscripts, and technical writing — extracted from [BINTEX](https://bintex.life).
+Open-source citation, paper/journal integrity, statistical forensics, and claim-grounding verification engine for AI research agents, academic manuscripts, and technical writing — extracted from [BINTEX](https://bintex.life).
 
-Zero runtime dependencies. Node.js 20+. Runs as a **TypeScript SDK**, **CLI**, **MCP server**, and **reusable GitHub Action**, with native **[Exa](https://exa.ai) Search & Contents** as the default web grounding backend alongside **CrossRef**, **OpenAlex**, and **PubMed**.
+Zero runtime dependencies. Node.js 20+. Runs as a **TypeScript SDK**, **CLI**, **MCP server**, and **reusable GitHub Action**, with native **[Exa](https://exa.ai) Search & Contents** as the default web grounding and post-publication scrutiny backend alongside **CrossRef**, **OpenAlex**, and **PubMed**.
 
 ---
 
@@ -29,8 +29,15 @@ LLMs and deep-research agents routinely fabricate DOIs, shift publication years,
    - Hydrates open abstracts (CrossRef JATS, OpenAlex inverted index, PubMed eFetch) and web text (**Exa Contents**).
    - Enforces **deterministic verbatim substring verification** on every supporting quote (paraphrased or invented model quotes are rejected and replaced with real excerpts).
    - Includes BINTEX's monotonic `validateEvidenceMatch` / `validateRelationshipReview` proof checkers and scale-invariant `ec-2.2.0` confidence scorer.
+3. **Tier 3 — Deterministic Paper & Journal Integrity Forensics (`v0.2.0`)**
+   - **Paper Integrity Dossier (`paper` / `auditPaperIntegrity`)**: Paste any DOI, arXiv ID/URL, PMID, OpenAlex Work ID, or manuscript text to run five verifiable layers:
+     1. **Retraction, Expression of Concern & Correction notices** across OpenAlex (`is_retracted`) and CrossRef (`update-to`, `updated-by`, `relation`).
+     2. **Reference-graph contamination**: Batch-audits cited works in OpenAlex to detect **retracted citations** plus factual author and same-venue citation ratios.
+     3. **Venue / Journal Health Context (`journal` / `auditJournal`)**: Exact OpenAlex retraction count and rate per 1,000 indexed works, multi-year publication volume spike detection (2.5x+ annual jumps above baseline), and DOAJ indexing status.
+     4. **Post-Publication Scrutiny via Exa**: Automatically searches `pubpeer.com`, `retractionwatch.com`, and `forbetterscience.com` (and optionally hydrates open-access full text) when `EXA_API_KEY` is configured.
+     5. **Deterministic Statistical Forensics & Text Fingerprints**: Rounding-aware Statcheck exact $p$-value recomputation for `t`, `F`, `chi2`, `r`, and `z` tests, **GRIM** integer-mean granularity verification (`grim` / `checkGrim`), curated Cabanac/Labbé **tortured phrases**, and literal undisclosed LLM copy-paste artifacts.
 
-> **Honest scope:** Bibliographic existence checks confirm whether a paper exists and matches its metadata; verbatim checks confirm a quote appears intact in the source. Semantic entailment still depends on an optional LLM judge (`--llm` / `judgeBatch`) or human review for high-stakes scientific, medical, or legal work.
+> **Design principles & honest scope:** `bintex-verify` never labels a paper "fraud", never emits black-box "fraud percentages", and deliberately excludes probabilistic AI-writing/perplexity detectors (which have high false-positive rates on non-native English researchers). Every integrity signal carries an authoritative registry URL, exact mathematical recomputation, or verbatim text excerpt for human expert review. Semantic entailment still depends on an optional LLM judge (`--llm` / `judgeBatch`) or human review for high-stakes scientific, medical, or legal work.
 
 ---
 
@@ -49,7 +56,7 @@ npx bintex-verify check paper.md
 git clone https://github.com/ahrufcodes/bintex-verify.git
 cd bintex-verify
 npm install
-npm test        # build + 31 offline unit tests
+npm test        # build + 42 offline unit tests
 npm run demo    # run offline audit demo on examples/sample-manuscript.md
 npm run bench   # run 20-case citation audit benchmark (or npm run bench:live)
 ```
@@ -65,6 +72,16 @@ node bin/bintex-verify.mjs check examples/sample-paper.tex --bib examples/sample
 
 # Audit a single citation, DOI, PMID, or URL
 node bin/bintex-verify.mjs ref "Vaswani, A. (2019). Attention Is All You Need. NeurIPS. https://doi.org/10.5555/3295222.3295349"
+
+# Run a Paper Integrity Dossier on any DOI, arXiv URL, PMID, or local text
+node bin/bintex-verify.mjs paper "10.1016/S0140-6736(20)31180-6" --fail-on-retracted
+node bin/bintex-verify.mjs paper "10.1038/s41586-021-03819-2" --text draft.txt
+
+# Run a Journal Health Profile by ISSN, OpenAlex source ID, or journal name
+node bin/bintex-verify.mjs journal "0028-0836"
+
+# Run a deterministic GRIM granularity check on an integer-scale mean (mean, sample size N)
+node bin/bintex-verify.mjs grim 3.45 12
 
 # Ground any claim live against the web & research papers via Exa Search + Contents
 EXA_API_KEY=your_key node bin/bintex-verify.mjs ground "Transformers dispense with recurrence entirely" --category "research paper"
@@ -91,6 +108,8 @@ Add `bintex-verify` as a stdio MCP server so coding and research agents can audi
 Exposed MCP tools:
 - `audit_reference` — Audit a citation string, DOI, PMID, or URL against CrossRef, OpenAlex, PubMed, and Exa Contents.
 - `verify_document` — Two-tier manuscript audit for Markdown, plain text, or LaTeX (+ BibTeX).
+- `audit_paper_integrity` — Generate a deterministic Paper Integrity Dossier (retractions, retracted citations, journal context, Exa PubPeer/Retraction Watch lookup, Statcheck p-values, tortured phrases & LLM artifacts).
+- `audit_journal_integrity` — Generate an OpenAlex Journal Health Profile (retraction rate per 1,000 works, volume spike detection, DOAJ status).
 - `ground_claim` — Live web & research grounding via native Exa Search + Contents, returning numbered verbatim passages.
 - `validate_evidence_match` — Deterministic monotonic validator for five-dimension scope checks and verbatim source passages.
 - `compute_evidence_confidence` — Deterministic `ec-2.2.0` report confidence scoring.
@@ -101,6 +120,10 @@ Exposed MCP tools:
 import {
   auditSingleReference,
   runCitationCheck,
+  auditPaperIntegrity,
+  auditJournal,
+  auditStatisticalReporting,
+  checkGrim,
   groundClaimWithExa,
   validateEvidenceMatch,
   computeEvidenceConfidence,
@@ -113,11 +136,22 @@ const ref = await auditSingleReference({
 });
 console.log(ref.status, ref.discrepancies, ref.suggestedCitation);
 
-// 2. Two-tier audit of a full manuscript (automatically uses EXA_API_KEY when set)
+// 2. Run a deterministic Paper Integrity Dossier + Journal Health Profile
+const dossier = await auditPaperIntegrity("10.1016/S0140-6736(20)31180-6");
+console.log(dossier.overallAttention, dossier.referenceAudit.retractedReferences);
+
+const journal = await auditJournal("0028-0836");
+console.log(journal.source?.displayName, journal.retractions.retractionRatePer1000);
+
+// 3. Pure-math statistical forensics (Statcheck + GRIM)
+console.log(auditStatisticalReporting("Group difference: t(42) = 1.15, p = .012."));
+console.log(checkGrim("3.45", 12));
+
+// 4. Two-tier audit of a full manuscript (automatically uses EXA_API_KEY when set)
 const report = await runCitationCheck({ text: markdownDraft, checkClaims: true });
 console.log(report.summary);
 
-// 3. Live web & research grounding via native Exa Search + Contents
+// 5. Live web & research grounding via native Exa Search + Contents
 const grounded = await groundClaimWithExa(
   "AlphaFold predicts protein structures with atomic accuracy",
   { category: "research paper", numResults: 5 }
@@ -138,7 +172,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: ahrufcodes/bintex-verify@v0.1.0
+      - uses: ahrufcodes/bintex-verify@v0.2.0
         with:
           file: paper/main.tex
           bib: paper/references.bib
@@ -153,6 +187,7 @@ jobs:
 
 `bintex-verify` uses **[Exa](https://exa.ai)** (`POST /search` and `POST /contents`) as its default web grounding and content extraction provider when `EXA_API_KEY` is configured — see the full **[Exa Integration Guide](./docs/EXA_INTEGRATION.md)**:
 - Hydrates clean verbatim page text for cited web URLs and bot-protected pages so Tier 2 verification has real source text to check against.
+- Powers `auditPaperIntegrity` post-publication scrutiny across `pubpeer.com`, `retractionwatch.com`, and `forbetterscience.com`, plus optional open-access full-text hydration for Statcheck and fingerprint scans.
 - Powers `groundClaimWithExa` / `bintex-verify ground` / MCP `ground_claim` with extractive highlights and numbered source passages.
 - Scholarly metadata checks (CrossRef, OpenAlex, PubMed) and direct HTTP URL checks continue to work with zero API keys when `EXA_API_KEY` is unset.
 
@@ -185,6 +220,10 @@ Compare citation fabrication, metadata drift, and orphan-citation rates across r
 | --- | --- |
 | `src/bibliographic-audit.ts` | Two-stage CrossRef + OpenAlex + PubMed + Exa Contents reference audit & canonical repair |
 | `src/citation-checker.ts` | Two-tier manuscript audit (bibliography parsing, orphan detection, verbatim quote enforcement) |
+| `src/paper-integrity.ts` | 5-layer Paper Integrity Dossier (retractions, retracted citations, venue context, Exa PubPeer/RW, stats/fingerprints) |
+| `src/journal-audit.ts` | OpenAlex Journal Health Profile (retraction rate per 1,000 works, volume spike detection, DOAJ status) |
+| `src/statistical-forensics.ts` | Pure-TS special functions, rounding-aware Statcheck (`t`, `F`, `chi2`, `r`, `z`), and GRIM granularity test |
+| `src/integrity-fingerprints.ts` | Deterministic curated tortured-phrase and literal LLM copy-paste artifact scanner |
 | `src/exa.ts` | Native Exa Search & Contents API client + live claim grounding |
 | `src/citation-verifier.ts` | Batched PubMed eSummary, DOI handle registry, HTTP 403 scholarly title→DOI rescue, Exa rescue |
 | `src/citation-audit.ts` | Post-hoc inline `[N]` / `(N)` citation range and section-scope checks |

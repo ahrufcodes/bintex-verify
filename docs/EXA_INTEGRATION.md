@@ -22,6 +22,7 @@ When `EXA_API_KEY` is set, `bintex-verify` automatically uses Exa across all fou
 | `runCitationCheck` (Tier 2) | `POST /contents` | Hydrates clean source text for web citations and scholarly links missing open abstracts so deterministic verbatim quote checking can run. |
 | `verifyReferences` | `POST /contents` | Rescues bot-protected (HTTP 401/403/406) web references that reject raw `HEAD`/`GET` probes. |
 | `groundClaimWithExa` / `bintex-verify ground` / MCP `ground_claim` | `POST /search` | Grounds any factual or research claim against the live web and research papers with extractive `highlights` and numbered verbatim `passages`. |
+| `auditPaperIntegrity` / `bintex-verify paper` / MCP `audit_paper_integrity` | `POST /search` + `POST /contents` | Searches `pubpeer.com`, `retractionwatch.com`, and `forbetterscience.com` for post-publication scrutiny notices and optionally hydrates open-access full text for deterministic Statcheck & tortured-phrase scanning. |
 
 ---
 
@@ -74,7 +75,7 @@ const report = await runCitationCheck({
 ### 4. GitHub Action with Exa
 
 ```yaml
-- uses: ahrufcodes/bintex-verify@v0.1.0
+- uses: ahrufcodes/bintex-verify@v0.2.0
   with:
     file: paper/main.tex
     bib: paper/references.bib
@@ -87,4 +88,4 @@ const report = await runCitationCheck({
 
 - CLI: pass `--no-exa`
 - SDK: pass `{ useExa: false }`
-- MCP: pass `"useExa": false` in `audit_reference` or `verify_document` arguments
+- MCP: pass `"useExa": false` in `audit_reference`, `verify_document`, or `audit_paper_integrity` arguments
