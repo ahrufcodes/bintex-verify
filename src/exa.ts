@@ -7,6 +7,8 @@
  */
 
 import { selectEvidenceExcerpt } from "./source-excerpts.js";
+import { sourcePassages } from "./evidence-match.js";
+import { cancelResponseBody, isSafePublicHttpUrl } from "./net-safety.js";
 
 export interface ExaClientOptions {
   apiKey?: string;
@@ -97,6 +99,17 @@ export interface ExaClaimGroundingResult {
 
 const DEFAULT_EXA_BASE_URL = "https://api.exa.ai";
 const DEFAULT_EXA_TIMEOUT_MS = 12_000;
+const EXA_CONTENTS_BATCH_SIZE = 25;
+
+function clampPositiveInt(
+  value: number | undefined,
+  fallback: number,
+  min: number,
+  max: number
+): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(value)));
+}
 
 export function resolveExaApiKey(options?: ExaClientOptions): string | undefined {
   const key = options?.apiKey ?? (typeof process !== "undefined" ? process.env?.EXA_API_KEY : undefined);
@@ -117,29 +130,6 @@ function normalizeUrlKey(raw: string): string {
   }
 }
 
-function buildNumberedPassages(
-  citationNumber: number,
-  excerpt: string
-): Array<{ id: string; quote: string }> {
-  const text = excerpt.replace(/\s+/g, " ").trim();
-  if (!text) return [];
-  const passages: Array<{ id: string; quote: string }> = [];
-  for (let start = 0; start < text.length; ) {
-    let end = Math.min(text.length, start + 1000);
-    if (end < text.length) {
-      const boundary = text.lastIndexOf(" ", end);
-      if (boundary > start + 500) end = boundary;
-    }
-    if (end - start >= 20) {
-      passages.push({ id: `${citationNumber}:${start}`, quote: text.slice(start, end).trim() });
-    }
-    if (end === text.length) break;
-    const nextBoundary = text.indexOf(" ", end - 180);
-    start = nextBoundary >= 0 && nextBoundary < end ? nextBoundary + 1 : end;
-  }
-  return passages;
-}
-
 /**
  * Run a native Exa Search API call (`POST /search`) with extractive highlights
  * and/or clean page text for downstream claim verification.
@@ -158,12 +148,12 @@ export async function exaSearch(
   }
 
   const baseUrl = (options.baseUrl || DEFAULT_EXA_BASE_URL).replace(/\/+$/, "");
-  const timeoutMs = options.timeoutMs ?? DEFAULT_EXA_TIMEOUT_MS;
+  const timeoutMs = clampPositiveInt(options.timeoutMs, DEFAULT_EXA_TIMEOUT_MS, 500, 120_000);
   const fetchImpl = options.fetchFn ?? fetch;
 
   const includeHighlights = options.includeHighlights !== false;
   const includeText = options.includeText !== false;
-  const maxCharacters = options.maxCharacters ?? 3000;
+  const maxCharacters = clampPositiveInt(options.maxCharacters, 3000, 100, 50_000);
 
   const contents: Record<string, unknown> = {};
   if (includeText) {
@@ -179,9 +169,9 @@ export async function exaSearch(
   const body: Record<string, unknown> = {
     query: cleanQuery,
     type: options.type ?? "auto",
-    numResults: Math.max(1, Math.min(25, options.numResults ?? 5)),
-    contents,
+    numResults: clampPositiveInt(options.numResults, 5, 1, 25),
   };
+  if (Object.keys(contents).length > 0) body.contents = contents;
   if (options.category) body.category = options.category;
   if (options.includeDomains?.length) body.includeDomains = options.includeDomains;
   if (options.excludeDomains?.length) body.excludeDomains = options.excludeDomains;
@@ -204,13 +194,14 @@ export async function exaSearch(
     throw new Error(`Exa Search API failed (${res.status}): ${errText.slice(0, 240)}`);
   }
 
-  const json = (await res.json()) as {
+  const rawJson = (await res.json()) as {
     requestId?: string;
     resolvedSearchType?: string;
     results?: Array<Record<string, unknown>>;
-  };
+  } | null;
+  const json = rawJson && typeof rawJson === "object" ? rawJson : {};
 
-  const results: ExaSearchResultItem[] = (json.results ?? [])
+  const results: ExaSearchResultItem[] = (Array.isArray(json.results) ? json.results : [])
     .filter((row): row is Record<string, unknown> => Boolean(row && typeof row === "object"))
     .map((row) => ({
       id: String(row.id || row.url || ""),
@@ -240,8 +231,9 @@ export async function exaSearch(
 }
 
 /**
- * Fetch clean verbatim page text for one or more URLs via Exa Contents API
- * (`POST /contents`). Returns results indexed by exact and normalized URL.
+ * Fetch clean verbatim page text for one or more public HTTP(S) URLs via Exa
+ * Contents API (`POST /contents`), batching in chunks of 25 and filtering out
+ * private/loopback URLs. Returns results indexed by exact and normalized URL.
  */
 export async function exaGetContents(
   urls: string[],
@@ -251,70 +243,80 @@ export async function exaGetContents(
   const apiKey = resolveExaApiKey(options);
   if (!apiKey || urls.length === 0) return out;
 
-  const cleanUrls = Array.from(
-    new Set(
-      urls.filter((u) => {
-        try {
-          const parsed = new URL(u);
-          return parsed.protocol === "http:" || parsed.protocol === "https:";
-        } catch {
-          return false;
-        }
-      })
-    )
-  ).slice(0, 25);
-
+  const cleanUrls = Array.from(new Set(urls.filter((u) => isSafePublicHttpUrl(u))));
   if (cleanUrls.length === 0) return out;
 
   const baseUrl = (options.baseUrl || DEFAULT_EXA_BASE_URL).replace(/\/+$/, "");
-  const timeoutMs = options.timeoutMs ?? DEFAULT_EXA_TIMEOUT_MS;
+  const timeoutMs = clampPositiveInt(options.timeoutMs, DEFAULT_EXA_TIMEOUT_MS, 500, 120_000);
+  const maxCharacters = clampPositiveInt(options.maxCharacters, 4000, 100, 50_000);
+  const highlightMaxCharacters = clampPositiveInt(
+    options.highlightMaxCharacters,
+    1200,
+    100,
+    20_000
+  );
   const fetchImpl = options.fetchFn ?? fetch;
 
-  const body: Record<string, unknown> = {
-    urls: cleanUrls,
-    text: { maxCharacters: options.maxCharacters ?? 4000 },
-  };
-  if (options.highlightQuery) {
-    body.highlights = {
-      query: options.highlightQuery,
-      maxCharacters: options.highlightMaxCharacters ?? 1200,
-    };
+  const batches: string[][] = [];
+  for (let i = 0; i < cleanUrls.length; i += EXA_CONTENTS_BATCH_SIZE) {
+    batches.push(cleanUrls.slice(i, i + EXA_CONTENTS_BATCH_SIZE));
   }
 
-  try {
-    const res = await fetchImpl(`${baseUrl}/contents`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        "x-api-key": apiKey,
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!res.ok) return out;
-    const json = (await res.json()) as { results?: Array<Record<string, unknown>> };
-    for (const row of json.results ?? []) {
-      const url = typeof row.url === "string" ? row.url.trim() : "";
-      if (!url) continue;
-      const item: ExaContentItem = {
-        url,
-        title: typeof row.title === "string" && row.title.trim() ? row.title.trim() : undefined,
-        author: typeof row.author === "string" && row.author.trim() ? row.author.trim() : undefined,
-        publishedDate:
-          typeof row.publishedDate === "string" && row.publishedDate.trim()
-            ? row.publishedDate.trim()
-            : undefined,
-        text: typeof row.text === "string" && row.text.trim() ? row.text.trim() : undefined,
-        highlights: Array.isArray(row.highlights)
-          ? row.highlights.filter((h): h is string => typeof h === "string" && h.trim().length > 0)
-          : undefined,
+  for (const batchUrls of batches) {
+    const body: Record<string, unknown> = {
+      urls: batchUrls,
+      text: { maxCharacters },
+    };
+    if (options.highlightQuery) {
+      body.highlights = {
+        query: options.highlightQuery,
+        maxCharacters: highlightMaxCharacters,
       };
-      out.set(url, item);
-      out.set(normalizeUrlKey(url), item);
     }
-  } catch {
-    // Graceful degradation: callers fall back to scholarly APIs or direct HTTP
+
+    try {
+      const res = await fetchImpl(`${baseUrl}/contents`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "x-api-key": apiKey,
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) {
+        await cancelResponseBody(res);
+        continue;
+      }
+      const rawJson = (await res.json()) as { results?: Array<Record<string, unknown>> } | null;
+      const rows = rawJson && Array.isArray(rawJson.results) ? rawJson.results : [];
+      for (const row of rows) {
+        if (!row || typeof row !== "object") continue;
+        const url = typeof row.url === "string" ? row.url.trim() : "";
+        if (!url) continue;
+        const item: ExaContentItem = {
+          url,
+          title: typeof row.title === "string" && row.title.trim() ? row.title.trim() : undefined,
+          author:
+            typeof row.author === "string" && row.author.trim() ? row.author.trim() : undefined,
+          publishedDate:
+            typeof row.publishedDate === "string" && row.publishedDate.trim()
+              ? row.publishedDate.trim()
+              : undefined,
+          text: typeof row.text === "string" && row.text.trim() ? row.text.trim() : undefined,
+          highlights: Array.isArray(row.highlights)
+            ? row.highlights.filter(
+                (h): h is string => typeof h === "string" && h.trim().length > 0
+              )
+            : undefined,
+        };
+        out.set(url, item);
+        out.set(normalizeUrlKey(url), item);
+      }
+    } catch {
+      // Graceful degradation: callers fall back to scholarly APIs or direct HTTP
+    }
   }
   return out;
 }
@@ -347,12 +349,11 @@ export async function groundClaimWithExa(
     ...options,
   });
 
+  const excerptLimit = clampPositiveInt(options.maxCharacters, 2400, 100, 50_000);
   const sources: ExaGroundedSource[] = response.results.map((item, idx) => {
     const number = idx + 1;
     const rawText = item.text || (item.highlights ?? []).join("\n\n");
-    const excerpt = rawText
-      ? selectEvidenceExcerpt(rawText, claim, options.maxCharacters ?? 2400)
-      : "";
+    const excerpt = rawText ? selectEvidenceExcerpt(rawText, claim, excerptLimit) : "";
     return {
       number,
       url: item.url,
@@ -362,7 +363,7 @@ export async function groundClaimWithExa(
       score: item.score,
       excerpt,
       highlights: item.highlights ?? [],
-      passages: buildNumberedPassages(number, excerpt),
+      passages: sourcePassages(number, excerpt),
     };
   });
 

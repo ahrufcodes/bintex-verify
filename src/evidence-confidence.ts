@@ -99,7 +99,10 @@ export function computeEvidenceConfidence(input: {
       unreadableWeight += weight;
       continue;
     }
-    const verdict = verdictOf(claim.status, claim.verdict);
+    const verdict =
+      claim.checked === false
+        ? "NOT_ENOUGH_EVIDENCE"
+        : verdictOf(claim.status, claim.verdict);
     const refs = claimReferences(claim.citationNumbers, references);
     const cited = claim.cited ?? refs.length > 0;
     const verifiedRatio = ratio(
@@ -122,6 +125,18 @@ export function computeEvidenceConfidence(input: {
       if (verdict === "SUPPORTED") criticalSupportedWeight += weight;
       if (verdict === "REFUTED") criticalRefuted += 1;
     }
+  }
+
+  if (totalWeight === 0 && unreadableWeight === 0) {
+    return {
+      formulaVersion: EVIDENCE_CONFIDENCE_FORMULA_VERSION,
+      status: "unavailable",
+      score: null,
+      level: "Unavailable",
+      components: [],
+      capsApplied: ["No factual claims were available for assessment."],
+      modelSelfRating: input.modelSelfRating,
+    };
   }
 
   if (criticalRefuted > 0) {

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { auditSingleReference } from "./bibliographic-audit.js";
 import { runCitationCheck, type CitationCheckReport } from "./citation-checker.js";
 import { bibTeXToStructuredCitations, normalizeLatexDocument } from "./document-parsers.js";
@@ -8,18 +9,31 @@ import { auditJournal, type JournalAuditResult } from "./journal-audit.js";
 import { createOpenAICompatibleJudge } from "./llm-judge.js";
 import { auditPaperIntegrity, type PaperIntegrityDossier } from "./paper-integrity.js";
 import { checkGrim } from "./statistical-forensics.js";
+import { PACKAGE_VERSION } from "./version.js";
 
-const VERSION = "0.2.0";
+const VERSION = PACKAGE_VERSION;
+
+const EXA_CATEGORIES = new Set<ExaSearchCategory>([
+  "company",
+  "research paper",
+  "news",
+  "pdf",
+  "github",
+  "tweet",
+  "personal site",
+  "linkedin profile",
+  "financial report",
+]);
 
 const HELP_TEXT = `bintex-verify v${VERSION} — Open-source citation, paper integrity, and claim-grounding verifier
 
 Usage:
-  bintex-verify check <file> [options]       Audit a Markdown, LaTeX (.tex), BibTeX (.bib), or text manuscript
-  bintex-verify paper <doi|arxiv|pmid|text>  Run a Paper Integrity Dossier (retractions, cited retractions, PubPeer/Exa, statcheck, fingerprints)
-  bintex-verify journal "<name|ISSN>"        Run a Journal Health Profile (retraction rate, volume spikes, DOAJ indexing)
-  bintex-verify ref "<citation>" [options]   Audit a single citation string, DOI, PMID, or URL
-  bintex-verify ground "<claim>" [options]   Ground a claim via Exa Search & Contents (requires EXA_API_KEY)
-  bintex-verify grim <mean> <N> [items]      Run a deterministic GRIM granularity check on an integer-scale mean
+  bintex-verify check <file> [options]        Audit a Markdown, LaTeX (.tex), BibTeX (.bib), or text manuscript
+  bintex-verify paper [doi|arxiv|pmid|title]  Run a Paper Integrity Dossier (or pass --text <file> for local text)
+  bintex-verify journal "<name|ISSN>"         Run a Journal Health Profile (retraction rate, volume spikes, DOAJ indexing)
+  bintex-verify ref "<citation>" [options]    Audit a single citation string, DOI, PMID, or URL
+  bintex-verify ground "<claim>" [options]    Ground a claim via Exa Search & Contents (requires EXA_API_KEY)
+  bintex-verify grim <mean> <N> [items]       Run a deterministic GRIM granularity check on an integer-scale mean
 
 Check options:
   --bib <file>          Attach a BibTeX (.bib) file when auditing a .tex manuscript
@@ -31,18 +45,34 @@ Check options:
   --fail-on-major       Exit with code 2 if any major reference discrepancy is detected
   --fail-on-minor       Exit with code 2 if any major or minor reference discrepancy is detected
   --fail-on-orphan      Exit with code 2 if any inline citation has no matching bibliography entry
-  --max-refs <n>        Maximum references to audit (default: 25)
-  --max-claims <n>      Maximum cited claims to audit (default: 20)
+  --max-refs <n>        Maximum references to audit (default: 25; 0 skips reference audits)
+  --max-claims <n>      Maximum cited claims to audit (default: 20; 0 skips claim audits)
 
 Paper options:
-  --text <file>         Attach local manuscript/extracted text for full-text statcheck & fingerprint scans
+  --text <file>         Attach local manuscript/extracted text for full-text statcheck & fingerprint scans (may be used without a query)
+  --no-exa              Disable Exa Search/Contents even if EXA_API_KEY is set
+  --max-refs <n>        Maximum cited references to batch-check in OpenAlex (default: 50; 0 skips)
   --fail-on-retracted   Exit with code 2 if the paper itself is retracted
   --fail-on-high        Exit with code 2 if overallAttention is retracted or high_attention
-  --markdown / --json   Output formatted Markdown dossier or JSON
+  --markdown            Output formatted Markdown dossier (default)
+  --json                Output machine-readable JSON
+
+Journal options:
+  --markdown            Output formatted Markdown profile (default)
+  --json                Output machine-readable JSON
+
+Ref options:
+  --no-exa              Disable Exa Contents even if EXA_API_KEY is set
+  --fail-on-major       Exit with code 2 on major_inconsistency
+  --fail-on-minor       Exit with code 2 on major_inconsistency or minor_inconsistency
+  --json                Output machine-readable JSON
 
 Ground options:
-  --limit <n>           Number of Exa sources to retrieve (default: 5)
+  --limit <n>           Number of Exa sources to retrieve (1-25, default: 5)
   --category <name>     Exa category (e.g. "research paper", "news", "company", "github", "pdf")
+  --json                Output machine-readable JSON
+
+GRIM options:
   --json                Output machine-readable JSON
 
 Environment variables:
@@ -53,12 +83,88 @@ Environment variables:
   LLM_MODEL             Optional model name (default: gpt-4o-mini)
 `;
 
-function parseArgs(argv: string[]) {
+const VALUE_FLAGS = new Set([
+  "bib",
+  "text",
+  "max-refs",
+  "max-claims",
+  "limit",
+  "category",
+]);
+
+const BOOLEAN_FLAGS = new Set([
+  "help",
+  "version",
+  "json",
+  "markdown",
+  "no-claims",
+  "no-exa",
+  "llm",
+  "fail-on-major",
+  "fail-on-minor",
+  "fail-on-orphan",
+  "fail-on-retracted",
+  "fail-on-high",
+]);
+
+const COMMAND_ALLOWED_FLAGS: Record<string, Set<string>> = {
+  check: new Set([
+    "help",
+    "version",
+    "bib",
+    "json",
+    "markdown",
+    "no-claims",
+    "no-exa",
+    "llm",
+    "fail-on-major",
+    "fail-on-minor",
+    "fail-on-orphan",
+    "max-refs",
+    "max-claims",
+  ]),
+  paper: new Set([
+    "help",
+    "version",
+    "text",
+    "json",
+    "markdown",
+    "no-exa",
+    "max-refs",
+    "fail-on-retracted",
+    "fail-on-high",
+  ]),
+  journal: new Set(["help", "version", "json", "markdown"]),
+  ref: new Set(["help", "version", "json", "no-exa", "fail-on-major", "fail-on-minor"]),
+  ground: new Set(["help", "version", "json", "limit", "category"]),
+  grim: new Set(["help", "version", "json"]),
+};
+
+const NEGATIVE_NUMBER_RE = /^-(?:\d+(?:\.\d+)?|\.\d+)$/;
+
+interface ParsedArgs {
+  positional: string[];
+  flags: Record<string, string | boolean>;
+  errors: string[];
+}
+
+function parseArgs(argv: string[]): ParsedArgs {
   const positional: string[] = [];
   const flags: Record<string, string | boolean> = {};
+  const errors: string[] = [];
+  let afterDoubleDash = false;
+
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
-    if (!token.startsWith("-")) {
+    if (afterDoubleDash) {
+      positional.push(token);
+      continue;
+    }
+    if (token === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!token.startsWith("-") || token === "-" || NEGATIVE_NUMBER_RE.test(token)) {
       positional.push(token);
       continue;
     }
@@ -70,26 +176,123 @@ function parseArgs(argv: string[]) {
       flags.version = true;
       continue;
     }
-    const clean = token.replace(/^--?/, "");
-    const next = argv[i + 1];
-    if (
-      ["bib", "text", "max-refs", "max-claims", "limit", "category"].includes(clean) &&
-      next &&
-      !next.startsWith("-")
-    ) {
-      flags[clean] = next;
-      i++;
-    } else {
-      flags[clean] = true;
+    if (!token.startsWith("--")) {
+      errors.push(`Error: unknown option: ${token}`);
+      continue;
     }
+
+    const body = token.slice(2);
+    const eqIndex = body.indexOf("=");
+    if (eqIndex !== -1) {
+      const name = body.slice(0, eqIndex);
+      const val = body.slice(eqIndex + 1);
+      if (VALUE_FLAGS.has(name)) {
+        if (val.length === 0) {
+          errors.push(`Error: --${name} requires a non-empty value.`);
+        } else {
+          flags[name] = val;
+        }
+      } else if (BOOLEAN_FLAGS.has(name)) {
+        errors.push(`Error: --${name} does not accept a value.`);
+      } else {
+        errors.push(`Error: unknown option: --${name}`);
+      }
+      continue;
+    }
+
+    if (VALUE_FLAGS.has(body)) {
+      const next = argv[i + 1];
+      const nextIsFlag =
+        next !== undefined &&
+        next.startsWith("-") &&
+        next !== "-" &&
+        !NEGATIVE_NUMBER_RE.test(next);
+      if (next === undefined || nextIsFlag) {
+        errors.push(`Error: --${body} requires a value.`);
+      } else {
+        flags[body] = next;
+        i++;
+      }
+      continue;
+    }
+
+    if (BOOLEAN_FLAGS.has(body)) {
+      flags[body] = true;
+      continue;
+    }
+
+    errors.push(`Error: unknown option: --${body}`);
   }
-  return { positional, flags };
+
+  return { positional, flags, errors };
+}
+
+function parseStrictInt(
+  raw: string,
+  label: string,
+  opts: { min: number; max?: number }
+): { value?: number; error?: string } {
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) {
+    return { error: `Error: ${label} must be an integer (received "${raw}").` };
+  }
+  const value = Number(trimmed);
+  if (
+    !Number.isSafeInteger(value) ||
+    value < opts.min ||
+    (opts.max !== undefined && value > opts.max)
+  ) {
+    const range = opts.max !== undefined ? `${opts.min}-${opts.max}` : `>= ${opts.min}`;
+    return { error: `Error: ${label} must be an integer in range ${range} (received "${raw}").` };
+  }
+  return { value };
+}
+
+function readRequiredFile(
+  filePath: string,
+  label: string
+): { content?: string; resolved: string; error?: string } {
+  const resolved = path.resolve(filePath);
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(resolved);
+  } catch {
+    return { resolved, error: `Error: ${label} not found: ${resolved}` };
+  }
+  if (!stat.isFile()) {
+    return { resolved, error: `Error: ${label} is not a regular file: ${resolved}` };
+  }
+  try {
+    return { resolved, content: fs.readFileSync(resolved, "utf8") };
+  } catch (err) {
+    return {
+      resolved,
+      error: `Error: failed to read ${label} (${resolved}): ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    };
+  }
+}
+
+function escapeMdInline(value: string): string {
+  return value.replace(/\r?\n/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function escapeMdCode(value: string): string {
+  const flat = value.replace(/\r?\n/g, " ");
+  let maxRun = 0;
+  for (const m of flat.matchAll(/`+/g)) {
+    if (m[0].length > maxRun) maxRun = m[0].length;
+  }
+  const fence = "`".repeat(maxRun + 1);
+  const needsPad = flat.startsWith("`") || flat.endsWith("`");
+  return needsPad ? `${fence} ${flat} ${fence}` : `${fence}${flat}${fence}`;
 }
 
 export function formatReportMarkdown(report: CitationCheckReport, sourceLabel: string): string {
   const s = report.summary;
   const lines: string[] = [
-    `## bintex-verify Report — \`${sourceLabel}\``,
+    `## bintex-verify Report — ${escapeMdCode(sourceLabel)}`,
     "",
     `| Metric | Count |`,
     `| --- | ---: |`,
@@ -99,9 +302,27 @@ export function formatReportMarkdown(report: CitationCheckReport, sourceLabel: s
     `| Major discrepancies | ${s.referencesMajor} |`,
     `| Unverifiable | ${s.referencesUnverifiable} |`,
     `| Cited claims extracted | ${s.claimsTotal} |`,
+    `| Claims supported | ${s.claimsSupported} |`,
+    `| Claims partial | ${s.claimsPartial} |`,
+    `| Claims unsupported | ${s.claimsUnsupported} |`,
+    `| Claims inconclusive | ${s.claimsInconclusive} |`,
     `| Orphan citations | ${s.orphanCitations} |`,
     "",
   ];
+
+  if (report.truncatedReferences || report.truncatedClaims) {
+    const parts: string[] = [];
+    if (report.truncatedReferences) {
+      parts.push(`references capped at ${report.references.length}`);
+    }
+    if (report.truncatedClaims) {
+      parts.push(`cited claims capped at ${report.claims.length}`);
+    }
+    lines.push(
+      `> **Note:** Output was truncated (${parts.join("; ")}). Increase \`--max-refs\` or \`--max-claims\` to inspect all entries.`,
+      ""
+    );
+  }
 
   if (report.references.length > 0) {
     lines.push("### References", "");
@@ -115,12 +336,12 @@ export function formatReportMarkdown(report: CitationCheckReport, sourceLabel: s
               ? "MAJOR"
               : "UNVERIFIABLE";
       const via = ref.matchedBy ? ` (${ref.matchedBy})` : "";
-      lines.push(`- **[${ref.number}] ${badge}${via}** — ${ref.displayTitle}`);
+      lines.push(`- **[${ref.number}] ${badge}${via}** — ${escapeMdInline(ref.displayTitle)}`);
       for (const d of ref.discrepancies) {
-        lines.push(`  - \`${d.field}\` (${d.severity}): ${d.message}`);
+        lines.push(`  - ${escapeMdCode(d.field)} (${d.severity}): ${escapeMdInline(d.message)}`);
       }
       if (ref.status !== "verified" && ref.suggestedCitation) {
-        lines.push(`  - Suggested fix: \`${ref.suggestedCitation}\``);
+        lines.push(`  - Suggested fix: ${escapeMdCode(ref.suggestedCitation)}`);
       }
     }
     lines.push("");
@@ -132,10 +353,12 @@ export function formatReportMarkdown(report: CitationCheckReport, sourceLabel: s
   if (flaggedClaims.length > 0) {
     lines.push("### Flagged Claims", "");
     for (const claim of flaggedClaims) {
-      lines.push(`- **${claim.verdict.toUpperCase()}** ${claim.citationMarkers.join(" ")}: ${claim.sentence}`);
-      lines.push(`  - ${claim.reason}`);
+      lines.push(
+        `- **${claim.verdict.toUpperCase()}** ${claim.citationMarkers.join(" ")}: ${escapeMdInline(claim.sentence)}`
+      );
+      lines.push(`  - ${escapeMdInline(claim.reason)}`);
       if (claim.evidenceQuote) {
-        lines.push(`  - Source excerpt: "${claim.evidenceQuote}"`);
+        lines.push(`  - Source excerpt: "${escapeMdInline(claim.evidenceQuote)}"`);
       }
     }
     lines.push("");
@@ -150,8 +373,21 @@ function formatReportTerminal(report: CitationCheckReport, sourceLabel: string):
     `bintex-verify — ${sourceLabel}`,
     `References: ${s.referencesTotal} total | ${s.referencesVerified} verified | ${s.referencesMinor} minor | ${s.referencesMajor} major | ${s.referencesUnverifiable} unverifiable`,
     `Claims:     ${s.claimsTotal} cited | ${s.claimsSupported} supported | ${s.claimsPartial} partial | ${s.claimsUnsupported} unsupported | ${s.claimsInconclusive} inconclusive | ${s.orphanCitations} orphan markers`,
-    "",
   ];
+
+  if (report.truncatedReferences || report.truncatedClaims) {
+    const parts: string[] = [];
+    if (report.truncatedReferences) {
+      parts.push(`references capped at ${report.references.length}`);
+    }
+    if (report.truncatedClaims) {
+      parts.push(`cited claims capped at ${report.claims.length}`);
+    }
+    lines.push(
+      `Notice:     truncated (${parts.join("; ")}) — pass --max-refs / --max-claims to inspect all entries.`
+    );
+  }
+  lines.push("");
 
   for (const ref of report.references) {
     const tag =
@@ -188,35 +424,44 @@ function formatReportTerminal(report: CitationCheckReport, sourceLabel: string):
   return lines.join("\n") + "\n";
 }
 
-export function formatPaperDossierMarkdown(dossier: PaperIntegrityDossier): string {
+export function formatPaperDossierMarkdown(
+  dossier: PaperIntegrityDossier,
+  fallbackLabel?: string
+): string {
   if (!dossier.paper) {
-    return `## Paper Integrity Dossier — Not Found\n\nNo indexed record matched \`${dossier.query}\`.\n`;
+    return `## Paper Integrity Dossier — Not Found\n\nNo indexed record matched ${escapeMdCode(dossier.query || fallbackLabel || "")}.\n`;
   }
   const p = dossier.paper;
   const r = dossier.referenceAudit;
+  const displayTitle = escapeMdInline(p.title || fallbackLabel || "Local Manuscript");
   const lines: string[] = [
-    `## Paper Integrity Dossier — ${p.title}`,
+    `## Paper Integrity Dossier — ${displayTitle}`,
     "",
-    `- **Attention level:** \`${dossier.overallAttention.toUpperCase()}\``,
-    `- **Authors:** ${p.authorSummary || "Unknown"}${p.year ? ` (${p.year})` : ""}`,
-    `- **Venue:** ${p.journal || "Unknown"}${p.doi ? ` | **DOI:** \`${p.doi}\`` : ""}${p.pmid ? ` | **PMID:** \`${p.pmid}\`` : ""}`,
+    `- **Attention level:** ${escapeMdCode(dossier.overallAttention.toUpperCase())}`,
+    `- **Authors:** ${escapeMdInline(p.authorSummary || "Unknown")}${p.year ? ` (${p.year})` : ""}`,
+    `- **Venue:** ${escapeMdInline(p.journal || "Unknown")}${p.doi ? ` | **DOI:** ${escapeMdCode(p.doi)}` : ""}${p.pmid ? ` | **PMID:** ${escapeMdCode(p.pmid)}` : ""}`,
     `- **Retracted in registries:** ${p.isRetracted ? "**YES**" : "No"}`,
     `- **References audited:** ${r.auditedCount}/${r.totalReferencedWorks} | **Retracted citations:** ${r.retractedReferences.length}`,
     `- **Statistical checks:** ${dossier.statisticalChecks.totalParsed} parsed (${dossier.statisticalChecks.decisionInconsistent} decision-inconsistent, ${dossier.statisticalChecks.inconsistent} inconsistent)`,
-    `- **Text fingerprints (${dossier.textFingerprints.textCharsInspected} chars):** ${dossier.textFingerprints.torturedPhrases.length} tortured phrases, ${dossier.textFingerprints.llmArtifacts.length} LLM artifacts`,
+    `- **Text fingerprints (${dossier.textFingerprints.textCharsInspected} chars):** ${dossier.textFingerprints.torturedPhrases.length} tortured phrases, ${dossier.textFingerprints.llmArtifacts.length} LLM-interface phrases`,
     "",
   ];
 
   if (dossier.signals.length > 0) {
     lines.push("### Integrity Signals", "");
     for (const s of dossier.signals) {
-      lines.push(`- **[${s.severity.toUpperCase()}] \`${s.code}\`** — ${s.summary}`);
-      lines.push(`  - Evidence: ${s.evidence}`);
+      lines.push(`- **[${s.severity.toUpperCase()}] ${escapeMdCode(s.code)}** — ${escapeMdInline(s.summary)}`);
+      lines.push(`  - Evidence: ${escapeMdInline(s.evidence)}`);
       if (s.receiptUrl) lines.push(`  - Receipt: ${s.receiptUrl}`);
     }
     lines.push("");
   } else {
-    lines.push("### Integrity Signals", "", "- No automated integrity anomalies detected across checked registries and text.", "");
+    lines.push(
+      "### Integrity Signals",
+      "",
+      "- No automated integrity anomalies detected across checked registries and text.",
+      ""
+    );
   }
 
   if (dossier.journalContext?.found && dossier.journalContext.source) {
@@ -225,7 +470,7 @@ export function formatPaperDossierMarkdown(dossier: PaperIntegrityDossier): stri
     lines.push(
       "### Venue Context",
       "",
-      `- **${js.displayName}** (${js.publisher || "Unknown publisher"}) — ${js.worksCount.toLocaleString("en-US")} indexed works | DOAJ: ${js.isInDoaj ? "Yes" : "No"} | Retracted works: ${jr.retractedWorksCount ?? "n/a"} (${jr.retractionRatePer1000 ?? "n/a"} per 1,000)`,
+      `- **${escapeMdInline(js.displayName)}** (${escapeMdInline(js.publisher || "Unknown publisher")}) — ${js.worksCount.toLocaleString("en-US")} indexed works | DOAJ: ${js.isInDoaj ? "Yes" : "No (full-OA journals only)"} | Retracted works: ${jr.retractedWorksCount ?? "n/a"} (${jr.retractionRatePer1000 ?? "n/a"} per 1,000)`,
       ""
     );
   }
@@ -236,15 +481,15 @@ export function formatPaperDossierMarkdown(dossier: PaperIntegrityDossier): stri
 
 export function formatJournalAuditMarkdown(audit: JournalAuditResult): string {
   if (!audit.found || !audit.source) {
-    return `## Journal Health Profile — Not Found\n\nNo OpenAlex source matched \`${audit.query}\`.\n`;
+    return `## Journal Health Profile — Not Found\n\nNo OpenAlex source matched ${escapeMdCode(audit.query)}.\n`;
   }
   const s = audit.source;
   const r = audit.retractions;
   const lines: string[] = [
-    `## Journal Health Profile — ${s.displayName}`,
+    `## Journal Health Profile — ${escapeMdInline(s.displayName)}`,
     "",
-    `- **Publisher:** ${s.publisher || "Unknown"}${s.issnL ? ` | **ISSN-L:** \`${s.issnL}\`` : ""}${s.countryCode ? ` | **Country:** ${s.countryCode}` : ""}`,
-    `- **Indexed works:** ${s.worksCount.toLocaleString("en-US")} | **Citations:** ${s.citedByCount.toLocaleString("en-US")} | **DOAJ:** ${s.isInDoaj ? "Yes" : "No"}`,
+    `- **Publisher:** ${escapeMdInline(s.publisher || "Unknown")}${s.issnL ? ` | **ISSN-L:** ${escapeMdCode(s.issnL)}` : ""}${s.countryCode ? ` | **Country:** ${escapeMdInline(s.countryCode)}` : ""}`,
+    `- **Indexed works:** ${s.worksCount.toLocaleString("en-US")} | **Citations:** ${s.citedByCount.toLocaleString("en-US")} | **DOAJ:** ${s.isInDoaj ? "Yes" : "No (full-OA journals only)"}`,
     `- **Retracted works:** ${r.retractedWorksCount ?? "n/a"} (${r.retractionRatePer1000 ?? "n/a"} per 1,000 indexed works)`,
     "",
   ];
@@ -258,7 +503,9 @@ export function formatJournalAuditMarkdown(audit: JournalAuditResult): string {
   if (audit.signals.length > 0) {
     lines.push("### Signals", "");
     for (const sig of audit.signals) {
-      lines.push(`- **[${sig.severity.toUpperCase()}] \`${sig.code}\`** — ${sig.summary} (${sig.evidence})`);
+      lines.push(
+        `- **[${sig.severity.toUpperCase()}] ${escapeMdCode(sig.code)}** — ${escapeMdInline(sig.summary)} (${escapeMdInline(sig.evidence)})`
+      );
     }
     lines.push("");
   }
@@ -267,41 +514,83 @@ export function formatJournalAuditMarkdown(audit: JournalAuditResult): string {
 }
 
 export async function runCli(argv: string[]): Promise<number> {
-  const { positional, flags } = parseArgs(argv);
+  const { positional, flags, errors } = parseArgs(argv);
 
-  if (flags.version) {
+  if (flags.version && errors.length === 0) {
     process.stdout.write(`${VERSION}\n`);
     return 0;
   }
 
-  if (flags.help || positional.length === 0) {
+  if (flags.help && errors.length === 0) {
+    process.stdout.write(HELP_TEXT);
+    return 0;
+  }
+
+  if (errors.length > 0) {
+    for (const err of errors) {
+      process.stderr.write(`${err}\n`);
+    }
+    return 1;
+  }
+
+  if (positional.length === 0) {
     process.stdout.write(HELP_TEXT);
     return 0;
   }
 
   const command = positional[0];
+  const allowedFlags = COMMAND_ALLOWED_FLAGS[command];
+  if (!allowedFlags) {
+    process.stderr.write(`Unknown command: ${command}\n\n${HELP_TEXT}`);
+    return 1;
+  }
+
+  for (const key of Object.keys(flags)) {
+    if (!allowedFlags.has(key)) {
+      process.stderr.write(`Error: option --${key} is not valid for command "${command}".\n`);
+      return 1;
+    }
+  }
 
   if (command === "paper") {
     const target = positional.slice(1).join(" ").trim();
-    if (!target) {
-      process.stderr.write("Error: provide a DOI, arXiv ID, PMID, paper URL, or title.\n");
+    let fullText: string | undefined;
+    let textFileLabel: string | undefined;
+    if (typeof flags.text === "string") {
+      const fileRes = readRequiredFile(flags.text, "--text file");
+      if (fileRes.error) {
+        process.stderr.write(`${fileRes.error}\n`);
+        return 1;
+      }
+      fullText = fileRes.content;
+      textFileLabel = path.basename(fileRes.resolved);
+    }
+    if (!target && !fullText) {
+      process.stderr.write(
+        "Error: provide a DOI, arXiv ID, PMID, paper URL, title, or --text <file>.\n"
+      );
       return 1;
     }
-    const fullText =
-      typeof flags.text === "string" && fs.existsSync(path.resolve(flags.text))
-        ? fs.readFileSync(path.resolve(flags.text), "utf8")
-        : undefined;
+
+    let maxReferences = 50;
+    if (typeof flags["max-refs"] === "string") {
+      const parsed = parseStrictInt(flags["max-refs"], "--max-refs", { min: 0, max: 200 });
+      if (parsed.error) {
+        process.stderr.write(`${parsed.error}\n`);
+        return 1;
+      }
+      maxReferences = parsed.value!;
+    }
+
     const dossier = await auditPaperIntegrity(target, {
       fullText,
       useExa: flags["no-exa"] ? false : undefined,
-      maxReferences: flags["max-refs"]
-        ? Math.max(1, Math.min(50, parseInt(String(flags["max-refs"]), 10) || 50))
-        : 50,
+      maxReferences,
     });
     if (flags.json) {
       process.stdout.write(`${JSON.stringify(dossier, null, 2)}\n`);
     } else {
-      process.stdout.write(formatPaperDossierMarkdown(dossier));
+      process.stdout.write(formatPaperDossierMarkdown(dossier, textFileLabel));
     }
     if (flags["fail-on-retracted"] && dossier.overallAttention === "retracted") return 2;
     if (
@@ -332,15 +621,29 @@ export async function runCli(argv: string[]): Promise<number> {
     const meanStr = positional[1];
     const nStr = positional[2];
     const itemsStr = positional[3];
-    if (!meanStr || !nStr) {
+    if (!meanStr || !nStr || positional.length > 4) {
       process.stderr.write("Usage: bintex-verify grim <mean> <sampleSize> [items]\n");
       return 1;
     }
-    const result = checkGrim(
-      meanStr,
-      parseInt(nStr, 10),
-      itemsStr ? parseInt(itemsStr, 10) : 1
-    );
+    if (!/^[-+−–‐‑‒]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(meanStr.trim())) {
+      process.stderr.write(`Error: <mean> must be a finite number (received "${meanStr}").\n`);
+      return 1;
+    }
+    const parsedN = parseStrictInt(nStr, "<sampleSize>", { min: 1 });
+    if (parsedN.error) {
+      process.stderr.write(`${parsedN.error}\n`);
+      return 1;
+    }
+    let items = 1;
+    if (itemsStr !== undefined) {
+      const parsedItems = parseStrictInt(itemsStr, "[items]", { min: 1 });
+      if (parsedItems.error) {
+        process.stderr.write(`${parsedItems.error}\n`);
+        return 1;
+      }
+      items = parsedItems.value!;
+    }
+    const result = checkGrim(meanStr, parsedN.value!, items);
     if (flags.json) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     } else {
@@ -381,7 +684,11 @@ export async function runCli(argv: string[]): Promise<number> {
         process.stdout.write(`Suggested: ${result.suggestedCitation}\n`);
       }
     }
-    return result.status === "major_inconsistency" && flags["fail-on-major"] ? 2 : 0;
+    const failedMajor = Boolean(flags["fail-on-major"]) && result.status === "major_inconsistency";
+    const failedMinor =
+      Boolean(flags["fail-on-minor"]) &&
+      (result.status === "major_inconsistency" || result.status === "minor_inconsistency");
+    return failedMajor || failedMinor ? 2 : 0;
   }
 
   if (command === "ground") {
@@ -390,10 +697,28 @@ export async function runCli(argv: string[]): Promise<number> {
       process.stderr.write("Error: provide a claim string to ground via Exa.\n");
       return 1;
     }
-    const limit = flags.limit ? Math.max(1, parseInt(String(flags.limit), 10) || 5) : 5;
+    let limit = 5;
+    if (typeof flags.limit === "string") {
+      const parsed = parseStrictInt(flags.limit, "--limit", { min: 1, max: 25 });
+      if (parsed.error) {
+        process.stderr.write(`${parsed.error}\n`);
+        return 1;
+      }
+      limit = parsed.value!;
+    }
+    let category: ExaSearchCategory | undefined;
+    if (typeof flags.category === "string") {
+      if (!EXA_CATEGORIES.has(flags.category as ExaSearchCategory)) {
+        process.stderr.write(
+          `Error: invalid --category "${flags.category}". Valid categories: ${Array.from(EXA_CATEGORIES).join(", ")}.\n`
+        );
+        return 1;
+      }
+      category = flags.category as ExaSearchCategory;
+    }
     const result = await groundClaimWithExa(claim, {
       numResults: limit,
-      category: typeof flags.category === "string" ? (flags.category as ExaSearchCategory) : undefined,
+      category,
     });
     if (flags.json) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
@@ -411,42 +736,91 @@ export async function runCli(argv: string[]): Promise<number> {
 
   if (command === "check") {
     const filePath = positional[1];
-    if (!filePath) {
-      process.stderr.write("Error: provide a file path (e.g. bintex-verify check paper.md).\n");
+    if (!filePath || positional.length > 2) {
+      process.stderr.write("Error: provide a single file path (e.g. bintex-verify check paper.md).\n");
       return 1;
     }
-    const resolved = path.resolve(filePath);
-    if (!fs.existsSync(resolved)) {
-      process.stderr.write(`Error: file not found: ${resolved}\n`);
+    const targetFile = readRequiredFile(filePath, "file");
+    if (targetFile.error) {
+      process.stderr.write(`${targetFile.error}\n`);
       return 1;
     }
-    const rawContent = fs.readFileSync(resolved, "utf8");
+    const resolved = targetFile.resolved;
+    const rawContent = targetFile.content!;
     const ext = path.extname(resolved).toLowerCase();
+
+    let maxReferences: number | undefined;
+    if (typeof flags["max-refs"] === "string") {
+      const parsed = parseStrictInt(flags["max-refs"], "--max-refs", { min: 0 });
+      if (parsed.error) {
+        process.stderr.write(`${parsed.error}\n`);
+        return 1;
+      }
+      maxReferences = parsed.value;
+    }
+
+    let maxClaims: number | undefined;
+    if (typeof flags["max-claims"] === "string") {
+      const parsed = parseStrictInt(flags["max-claims"], "--max-claims", { min: 0 });
+      if (parsed.error) {
+        process.stderr.write(`${parsed.error}\n`);
+        return 1;
+      }
+      maxClaims = parsed.value;
+    }
+
+    if (flags.llm) {
+      const hasKey = Boolean(
+        process.env.LLM_API_KEY?.trim() || process.env.OPENAI_API_KEY?.trim()
+      );
+      const hasCustomBase = Boolean(process.env.LLM_BASE_URL?.trim());
+      if (!hasKey && !hasCustomBase) {
+        process.stderr.write(
+          "Error: --llm requires LLM_API_KEY or OPENAI_API_KEY (or LLM_BASE_URL for local endpoints like Ollama).\n"
+        );
+        return 1;
+      }
+    }
+
+    if (flags["fail-on-orphan"] && flags["no-claims"]) {
+      process.stderr.write(
+        "Warning: --fail-on-orphan has no effect when combined with --no-claims (inline claims are not extracted).\n"
+      );
+    }
 
     let text = rawContent;
     let citations = undefined;
     let checkClaims = !flags["no-claims"];
 
-    if (ext === ".bib") {
+    if (typeof flags.bib === "string") {
+      const bibFile = readRequiredFile(flags.bib, "--bib file");
+      if (bibFile.error) {
+        process.stderr.write(`${bibFile.error}\n`);
+        return 1;
+      }
+      if (ext === ".tex") {
+        const normalized = normalizeLatexDocument(rawContent, bibFile.content);
+        text = normalized.text;
+        citations = normalized.citations;
+      } else {
+        process.stderr.write(
+          `Warning: --bib is only applied when checking .tex manuscripts (ignoring for ${ext || "plain text"}).\n`
+        );
+        if (ext === ".bib") {
+          citations = bibTeXToStructuredCitations(rawContent);
+          text = "";
+          checkClaims = false;
+        }
+      }
+    } else if (ext === ".bib") {
       citations = bibTeXToStructuredCitations(rawContent);
       text = "";
       checkClaims = false;
     } else if (ext === ".tex") {
-      const bibContent =
-        typeof flags.bib === "string" && fs.existsSync(path.resolve(flags.bib))
-          ? fs.readFileSync(path.resolve(flags.bib), "utf8")
-          : undefined;
-      const normalized = normalizeLatexDocument(rawContent, bibContent);
+      const normalized = normalizeLatexDocument(rawContent, undefined);
       text = normalized.text;
       citations = normalized.citations;
     }
-
-    const maxReferences = flags["max-refs"]
-      ? Math.max(1, parseInt(String(flags["max-refs"]), 10) || 25)
-      : undefined;
-    const maxClaims = flags["max-claims"]
-      ? Math.max(1, parseInt(String(flags["max-claims"]), 10) || 20)
-      : undefined;
 
     const judgeBatch = flags.llm ? createOpenAICompatibleJudge() : undefined;
 
@@ -483,7 +857,8 @@ export async function runCli(argv: string[]): Promise<number> {
 
 const isDirectRun =
   typeof process !== "undefined" &&
-  Boolean(process.argv[1]?.endsWith("cli.js"));
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isDirectRun) {
   runCli(process.argv.slice(2))

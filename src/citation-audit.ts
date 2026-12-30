@@ -14,7 +14,8 @@ import type {
   SectionCitationAudit,
 } from "./types.js";
 
-const CITE_PATTERN = /\[(\d+(?:\s*,\s*\d+)*)\]|\((\d+(?:\s*,\s*\d+)*)\)/g;
+const CITE_PATTERN =
+  /\[(\d+(?:\s*[-–—,]\s*\d+)*)\](?!\()|\((\d+(?:\s*,\s*\d+)*)\)/g;
 
 /** Parse every inline citation number from a block of markdown content. */
 export function extractCitationNumbers(content: string): number[] {
@@ -23,13 +24,33 @@ export function extractCitationNumbers(content: string): number[] {
   CITE_PATTERN.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = CITE_PATTERN.exec(content)) !== null) {
-    const raw = m[1] ?? m[2];
-    if (!raw) continue;
-    const parsed = raw
-      .split(",")
-      .map((s) => parseInt(s.trim(), 10))
-      .filter((n) => Number.isFinite(n));
-    nums.push(...parsed);
+    const bracketRaw = m[1];
+    const parenRaw = m[2];
+    if (bracketRaw) {
+      for (const part of bracketRaw.split(",").map((s) => s.trim()).filter(Boolean)) {
+        const range = part.match(/^(\d+)\s*[-–—]\s*(\d+)$/);
+        if (range) {
+          const start = parseInt(range[1], 10);
+          const end = parseInt(range[2], 10);
+          if (Number.isFinite(start) && Number.isFinite(end) && end >= start && end - start <= 50) {
+            for (let n = start; n <= end; n++) nums.push(n);
+          }
+          continue;
+        }
+        const n = parseInt(part, 10);
+        if (Number.isFinite(n)) nums.push(n);
+      }
+    } else if (parenRaw) {
+      const parts = parenRaw.split(",").map((s) => s.trim()).filter(Boolean);
+      // Avoid misclassifying standalone parenthetical calendar years like (2024) or (1998)
+      if (parts.length === 1 && /^(?:19|20)\d{2}$/.test(parts[0])) {
+        continue;
+      }
+      for (const part of parts) {
+        const n = parseInt(part, 10);
+        if (Number.isFinite(n)) nums.push(n);
+      }
+    }
   }
   return nums;
 }

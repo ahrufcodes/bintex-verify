@@ -1,4 +1,5 @@
 import type { Reference } from "./types.js";
+import { extractDoiFromText } from "./bibliographic-audit.js";
 
 const COMMON_TWO_PART_SUFFIXES = new Set([
   "ac.uk", "co.uk", "gov.uk", "org.uk",
@@ -28,8 +29,9 @@ export function sourceDomain(reference: Reference): string | undefined {
   }
   const doiSource = reference.doi || reference.url;
   if (doiSource) {
-    const doiMatch = doiSource.match(/(?:doi\.org\/|doi:|^)(10\.\d{4,9})\//i);
-    if (doiMatch) return `doi:${doiMatch[1]}`;
+    const extracted = extractDoiFromText(doiSource);
+    const prefix = extracted?.match(/^(10\.\d{4,9})\//)?.[1];
+    if (prefix) return `doi:${prefix}`;
   }
   if (!reference.url) return undefined;
   try {

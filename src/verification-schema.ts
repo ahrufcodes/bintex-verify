@@ -28,10 +28,11 @@ export interface ReviewSchemaItem {
 }
 
 export function claimScopeSchema(items: Array<{ id: string }>): Schema {
+  const ids = items.map((item) => item.id).filter(Boolean);
   return object({
     claims: array(
       object({
-        id: enumeration(items.map((item) => item.id)),
+        id: ids.length ? enumeration(ids) : text,
         centrality: enumeration(["critical", "important", "supplementary", "synthesis"]),
         reportAbsence: { type: "boolean" },
         assertions: array(text),
@@ -49,10 +50,10 @@ export function verificationSchema(items: ReviewSchemaItem[], relationship = fal
             (source) => source.passages?.map((p) => p.id) || []
           );
           const passageId = ids.length ? enumeration(ids) : text;
-          const citationNumber: Schema = {
-            type: "integer",
-            enum: item.sources.map((s) => s.number),
-          };
+          const uniqueNumbers = [...new Set(item.sources.map((s) => s.number))];
+          const citationNumber: Schema = uniqueNumbers.length
+            ? { type: "integer", enum: uniqueNumbers }
+            : { type: "integer" };
           const counterQuote = object({ passageId, quote: text });
           const relation = enumeration(["entailed", "contradicted", "unknown"]);
           const absenceScan: Record<string, Schema> = item.reportAbsence

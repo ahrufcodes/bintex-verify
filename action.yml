@@ -21,15 +21,49 @@ inputs:
     description: "Fail the workflow if any major reference discrepancy is detected."
     required: false
     default: "true"
+  fail-on-minor:
+    description: "Fail the workflow if any major or minor reference discrepancy is detected."
+    required: false
+    default: "false"
   fail-on-orphan:
     description: "Fail the workflow if any inline citation has no matching bibliography entry."
     required: false
     default: "true"
+  max-refs:
+    description: "Optional maximum number of references to audit (default: 25)."
+    required: false
+    default: ""
+  max-claims:
+    description: "Optional maximum number of cited claims to audit (default: 20)."
+    required: false
+    default: ""
+  no-claims:
+    description: "Skip Tier 2 claim checks (run Tier 1 reference audit only)."
+    required: false
+    default: "false"
+  no-exa:
+    description: "Disable Exa Search/Contents even if exa-api-key is set."
+    required: false
+    default: "false"
 
 runs:
   using: "composite"
   steps:
+    - name: Check existing Node.js version
+      id: check-node
+      shell: bash
+      run: |
+        if command -v node >/dev/null 2>&1; then
+          MAJOR=$(node -p "parseInt(process.versions.node.split('.')[0], 10)" 2>/dev/null || echo 0)
+          if [ "$MAJOR" -ge 20 ]; then
+            echo "needs_setup=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        fi
+        echo "needs_setup=true" >> "$GITHUB_OUTPUT"
+
     - name: Setup Node.js
+      if: steps.check-node.outputs.needs_setup == 'true'
       uses: actions/setup-node@v4
       with:
         node-version: "22"
@@ -37,29 +71,75 @@ runs:
     - name: Build bintex-verify
       shell: bash
       working-directory: ${{ github.action_path }}
-      run: npm ci && npm run build
+      run: |
+        if [ ! -f dist/cli.js ]; then
+          npm ci --ignore-scripts && npm run build
+        fi
 
     - name: Run citation verification
       shell: bash
       env:
+        ACTION_PATH: ${{ github.action_path }}
         EXA_API_KEY: ${{ inputs.exa-api-key }}
+        INPUT_FILE: ${{ inputs.file }}
+        INPUT_BIB: ${{ inputs.bib }}
+        INPUT_FAIL_ON_MAJOR: ${{ inputs.fail-on-major }}
+        INPUT_FAIL_ON_MINOR: ${{ inputs.fail-on-minor }}
+        INPUT_FAIL_ON_ORPHAN: ${{ inputs.fail-on-orphan }}
+        INPUT_MAX_REFS: ${{ inputs.max-refs }}
+        INPUT_MAX_CLAIMS: ${{ inputs.max-claims }}
+        INPUT_NO_CLAIMS: ${{ inputs.no-claims }}
+        INPUT_NO_EXA: ${{ inputs.no-exa }}
       run: |
-        ARGS=(check "${{ inputs.file }}" --markdown)
-        if [ -n "${{ inputs.bib }}" ]; then
-          ARGS+=(--bib "${{ inputs.bib }}")
+        ARGS=(check --markdown)
+        if [ -n "$INPUT_BIB" ]; then
+          ARGS+=(--bib "$INPUT_BIB")
         fi
-        if [ "${{ inputs.fail-on-major }}" = "true" ]; then
+        if [ "$INPUT_FAIL_ON_MAJOR" = "true" ]; then
           ARGS+=(--fail-on-major)
         fi
-        if [ "${{ inputs.fail-on-orphan }}" = "true" ]; then
+        if [ "$INPUT_FAIL_ON_MINOR" = "true" ]; then
+          ARGS+=(--fail-on-minor)
+        fi
+        if [ "$INPUT_FAIL_ON_ORPHAN" = "true" ]; then
           ARGS+=(--fail-on-orphan)
         fi
+        if [ -n "$INPUT_MAX_REFS" ]; then
+          ARGS+=(--max-refs "$INPUT_MAX_REFS")
+        fi
+        if [ -n "$INPUT_MAX_CLAIMS" ]; then
+          ARGS+=(--max-claims "$INPUT_MAX_CLAIMS")
+        fi
+        if [ "$INPUT_NO_CLAIMS" = "true" ]; then
+          ARGS+=(--no-claims)
+        fi
+        if [ "$INPUT_NO_EXA" = "true" ]; then
+          ARGS+=(--no-exa)
+        fi
+        ARGS+=(-- "$INPUT_FILE")
+
+        ERR_FILE=$(mktemp)
+        trap 'rm -f "$ERR_FILE"' EXIT
         set +e
-        OUTPUT=$(node "${{ github.action_path }}/bin/bintex-verify.mjs" "${ARGS[@]}")
+        OUTPUT=$(node "$ACTION_PATH/bin/bintex-verify.mjs" "${ARGS[@]}" 2>"$ERR_FILE")
         EXIT_CODE=$?
         set -e
-        echo "$OUTPUT"
-        if [ -n "$GITHUB_STEP_SUMMARY" ]; then
-          echo "$OUTPUT" >> "$GITHUB_STEP_SUMMARY"
+
+        if [ -n "$OUTPUT" ]; then
+          printf '%s\n' "$OUTPUT"
         fi
-        exit $EXIT_CODE
+        if [ -s "$ERR_FILE" ]; then
+          cat "$ERR_FILE" >&2
+        fi
+        if [ -n "$GITHUB_STEP_SUMMARY" ]; then
+          if [ -n "$OUTPUT" ]; then
+            printf '%s\n' "$OUTPUT" >> "$GITHUB_STEP_SUMMARY"
+          elif [ -s "$ERR_FILE" ]; then
+            {
+              printf '## bintex-verify Error (exit code %s)\n\n```\n' "$EXIT_CODE"
+              cat "$ERR_FILE"
+              printf '```\n'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+        fi
+        exit "$EXIT_CODE"

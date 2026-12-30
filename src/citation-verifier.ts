@@ -7,12 +7,15 @@
  */
 
 import type { Finding, FindingVerification, Reference } from "./types.js";
+import { extractDoiFromText, extractPmidFromText } from "./bibliographic-audit.js";
 import {
   exaGetContents,
   findExaContent,
   isExaConfigured,
   type ExaClientOptions,
 } from "./exa.js";
+import { DEFAULT_USER_AGENT } from "./version.js";
+import { cancelResponseBody, isSafePublicHttpUrl, safeFetch } from "./net-safety.js";
 
 interface PubMedSummaryResult {
   result?: {
@@ -25,17 +28,24 @@ const PMID_BATCH_SIZE = 150;
 const URL_VERIFY_TIMEOUT_MS = 5000;
 const URL_VERIFY_CONCURRENCY = 4;
 const URL_VERIFY_BUDGET_MS = 20_000;
-const DEFAULT_USER_AGENT =
-  "bintex-verify/0.1.0 (https://github.com/ahrufcodes/bintex-verify; mailto:support@bintex.life)";
 
 async function verifyPMIDChunk(pmids: string[]): Promise<Set<string>> {
   const verified = new Set<string>();
+  const validPmids = pmids
+    .map((p) => p.trim())
+    .filter((p) => /^\d{1,9}$/.test(p));
+  if (validPmids.length === 0) return verified;
   try {
-    const url = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&id=${pmids.join(",")}&retmode=json`;
+    const idParam = validPmids.map((p) => encodeURIComponent(p)).join(",");
+    const url = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&id=${idParam}&retmode=json`;
     const response = await fetch(url, {
+      headers: { "User-Agent": DEFAULT_USER_AGENT, Accept: "application/json" },
       signal: AbortSignal.timeout(10000),
     });
-    if (!response.ok) return verified;
+    if (!response.ok) {
+      await cancelResponseBody(response);
+      return verified;
+    }
     const data = (await response.json()) as PubMedSummaryResult;
     if (data.result?.uids) {
       for (const uid of data.result.uids) {
@@ -63,21 +73,23 @@ export async function batchVerifyPMIDs(pmids: string[]): Promise<Set<string>> {
   return verified;
 }
 
-const PMID_REGEX = /(?:PMID[:\s]*)?(\d{7,9})/gi;
+const PMID_REGEX = /\bPMID[:\s#]+(\d{1,9})\b/gi;
 
 function extractPMIDs(finding: Finding): string[] {
   const pmids = new Set<string>();
   for (const ev of finding.evidence) {
     if (ev.url) {
-      const pubmedMatch = ev.url.match(/pubmed\.ncbi\.nlm\.nih\.gov\/(\d+)/);
-      if (pubmedMatch) pmids.add(pubmedMatch[1]);
+      const fromUrl = extractPmidFromText(ev.url);
+      if (fromUrl) pmids.add(fromUrl);
     }
     for (const match of ev.content.matchAll(PMID_REGEX)) {
       pmids.add(match[1]);
     }
   }
-  if (finding.metadata?.pmid) {
-    pmids.add(String(finding.metadata.pmid));
+  if (finding.metadata?.pmid !== undefined && finding.metadata?.pmid !== null) {
+    const rawMeta = String(finding.metadata.pmid).trim();
+    const extracted = extractPmidFromText(rawMeta) ?? (/^\d{1,9}$/.test(rawMeta) ? rawMeta : null);
+    if (extracted) pmids.add(extracted);
   }
   return Array.from(pmids);
 }
@@ -101,12 +113,7 @@ function scoreEvidenceStrength(
 
 /** The DOI inside a doi.org / dx.doi.org URL, doi: string, or arXiv URL/ID, or null. */
 export function extractDoi(url: string | undefined | null): string | null {
-  if (!url) return null;
-  const m = url.match(/(?:doi\.org\/|doi:)(10\.\d{4,9}\/[^\s"#?]+)/i);
-  if (m) return m[1].replace(/[.,;)]+$/, "");
-  const arxiv = url.match(/arxiv\.org\/(?:abs|pdf)\/(\d{4}\.\d{4,5})(?:v\d+)?/i);
-  if (arxiv) return `10.48550/arXiv.${arxiv[1]}`;
-  return null;
+  return extractDoiFromText(url);
 }
 
 async function doiExists(doi: string): Promise<boolean> {
@@ -114,11 +121,14 @@ async function doiExists(doi: string): Promise<boolean> {
     const response = await fetch(
       `https://doi.org/api/handles/${encodeURIComponent(doi)}`,
       {
-        headers: { Accept: "application/json" },
+        headers: { "User-Agent": DEFAULT_USER_AGENT, Accept: "application/json" },
         signal: AbortSignal.timeout(URL_VERIFY_TIMEOUT_MS),
       }
     );
-    if (!response.ok) return false;
+    if (!response.ok) {
+      await cancelResponseBody(response);
+      return false;
+    }
     const json = (await response.json()) as { responseCode?: number };
     return json.responseCode === 1;
   } catch {
@@ -165,7 +175,7 @@ async function resolveScholarlyDoiFallback(title: string): Promise<string | null
   try {
     const key = typeof process !== "undefined" ? process.env?.OPENALEX_API_KEY : undefined;
     const oaUrl =
-      `https://api.openalex.org/works?filter=title.search:${encodeURIComponent(trimmed)}&per_page=1` +
+      `https://api.openalex.org/works?search=${encodeURIComponent(trimmed)}&per_page=3` +
       `&select=display_name,doi&mailto=support@bintex.life${
         key ? `&api_key=${encodeURIComponent(key)}` : ""
       }`;
@@ -177,9 +187,12 @@ async function resolveScholarlyDoiFallback(title: string): Promise<string | null
       const json = (await res.json()) as {
         results?: Array<{ display_name?: string; doi?: string }>;
       };
-      const hit = json.results?.[0];
-      const doi = hit?.doi ? extractDoi(hit.doi) : null;
-      if (hit && doi && titlesRoughlyEqual(trimmed, hit.display_name)) return doi;
+      for (const hit of json.results ?? []) {
+        const doi = hit?.doi ? extractDoi(hit.doi) : null;
+        if (doi && titlesRoughlyEqual(trimmed, hit.display_name)) return doi;
+      }
+    } else {
+      await cancelResponseBody(res);
     }
   } catch {
     // Fall through to CrossRef
@@ -187,7 +200,7 @@ async function resolveScholarlyDoiFallback(title: string): Promise<string | null
   try {
     const crUrl = `https://api.crossref.org/works?query.bibliographic=${encodeURIComponent(
       trimmed
-    )}&rows=1&mailto=support@bintex.life`;
+    )}&rows=3&mailto=support@bintex.life`;
     const res = await fetch(crUrl, {
       headers,
       signal: AbortSignal.timeout(URL_VERIFY_TIMEOUT_MS),
@@ -196,8 +209,11 @@ async function resolveScholarlyDoiFallback(title: string): Promise<string | null
       const json = (await res.json()) as {
         message?: { items?: Array<{ title?: string[]; DOI?: string }> };
       };
-      const hit = json.message?.items?.[0];
-      if (hit?.DOI && titlesRoughlyEqual(trimmed, hit.title?.[0])) return hit.DOI.trim();
+      for (const hit of json.message?.items ?? []) {
+        if (hit?.DOI && titlesRoughlyEqual(trimmed, hit.title?.[0])) return hit.DOI.trim();
+      }
+    } else {
+      await cancelResponseBody(res);
     }
   } catch {
     // Unreachable
@@ -206,26 +222,39 @@ async function resolveScholarlyDoiFallback(title: string): Promise<string | null
 }
 
 async function urlResolves(url: string): Promise<{ ok: boolean; blocked: boolean }> {
+  if (!isSafePublicHttpUrl(url)) {
+    return { ok: false, blocked: false };
+  }
   const attempt = async (method: "HEAD" | "GET"): Promise<Response> =>
-    fetch(url, {
+    safeFetch(url, {
       method,
-      redirect: "follow",
-      signal: AbortSignal.timeout(URL_VERIFY_TIMEOUT_MS),
+      timeoutMs: URL_VERIFY_TIMEOUT_MS,
+      headers: { "User-Agent": DEFAULT_USER_AGENT },
     });
   try {
     let response = await attempt("HEAD");
-    if (response.status === 405 || response.status === 501) {
+    let status = response.status;
+    await cancelResponseBody(response);
+    if (status === 405 || status === 501) {
       response = await attempt("GET");
+      status = response.status;
+      await cancelResponseBody(response);
     }
-    if (response.status >= 200 && response.status < 300) {
+    if (status >= 200 && status < 300) {
       return { ok: true, blocked: false };
     }
-    const blocked =
-      response.status === 401 || response.status === 403 || response.status === 406;
+    const blocked = status === 401 || status === 403 || status === 406;
     return { ok: false, blocked };
   } catch {
     return { ok: false, blocked: false };
   }
+}
+
+function normalizedRefDoi(ref: Reference): string | null {
+  if (ref.doi) {
+    return extractDoi(ref.doi) ?? (ref.doi.trim() || null);
+  }
+  return extractDoi(ref.url);
 }
 
 export interface VerifyReferencesOptions {
@@ -247,28 +276,39 @@ export async function verifyReferences(
   options: VerifyReferencesOptions = {}
 ): Promise<Reference[]> {
   const pmids = references
-    .map((ref) => ref.pmid)
-    .filter((pmid): pmid is string => Boolean(pmid));
+    .map((ref) => ref.pmid?.trim())
+    .filter((pmid): pmid is string => Boolean(pmid && /^\d{1,9}$/.test(pmid)));
   const pendingPMIDs = batchVerifyPMIDs(Array.from(new Set(pmids)));
 
   const seenTargets = new Set<string>();
   const urlTargets = references.filter((ref) => {
-    if (ref.pmid || !ref.url) return false;
-    const doi = ref.doi || extractDoi(ref.url);
-    const key = doi ? `doi:${doi}` : `url:${ref.url}`;
+    if (ref.pmid) return false;
+    const doi = normalizedRefDoi(ref);
+    if (!doi && !ref.url) return false;
+    const key = doi ? `doi:${doi.toLowerCase()}` : `url:${ref.url}`;
     if (seenTargets.has(key)) return false;
     seenTargets.add(key);
     return true;
   });
 
-  const deadline = Date.now() + (options.budgetMs ?? URL_VERIFY_BUDGET_MS);
+  const budget =
+    options.budgetMs !== undefined && Number.isFinite(options.budgetMs) && options.budgetMs > 0
+      ? options.budgetMs
+      : URL_VERIFY_BUDGET_MS;
+  const deadline = Date.now() + budget;
   const urlVerified = new Map<string, boolean>();
   const doiVerified = new Map<string, boolean>();
   const titleDoiFallback = new Map<string, string>();
   const blockedUrls: string[] = [];
   let cursor = 0;
 
-  const maxConcurrency = options.concurrency ?? URL_VERIFY_CONCURRENCY;
+  const rawConc = options.concurrency;
+  const maxConcurrency = Math.max(
+    1,
+    rawConc !== undefined && Number.isFinite(rawConc)
+      ? Math.floor(rawConc)
+      : URL_VERIFY_CONCURRENCY
+  );
   const urlWorkerLimit =
     pmids.length > 0 ? Math.max(1, maxConcurrency - 1) : maxConcurrency;
 
@@ -277,13 +317,13 @@ export async function verifyReferences(
     async () => {
       while (cursor < urlTargets.length && Date.now() < deadline) {
         const target = urlTargets[cursor++];
-        if (!target.url) continue;
-        const doi = target.doi || extractDoi(target.url);
+        const doi = normalizedRefDoi(target);
         if (doi) {
-          if (!doiVerified.has(doi)) doiVerified.set(doi, await doiExists(doi));
+          const doiKey = doi.toLowerCase();
+          if (!doiVerified.has(doiKey)) doiVerified.set(doiKey, await doiExists(doi));
           continue;
         }
-        if (urlVerified.has(target.url)) continue;
+        if (!target.url || urlVerified.has(target.url)) continue;
         const probe = await urlResolves(target.url);
         urlVerified.set(target.url, probe.ok);
         if (!probe.ok && probe.blocked) {
@@ -299,7 +339,9 @@ export async function verifyReferences(
               continue;
             }
           }
-          blockedUrls.push(target.url);
+          if (isSafePublicHttpUrl(target.url)) {
+            blockedUrls.push(target.url);
+          }
         }
       }
     }
@@ -322,11 +364,12 @@ export async function verifyReferences(
   }
 
   return references.map((ref) => {
-    if (ref.pmid && verifiedPMIDs.has(ref.pmid)) {
+    const cleanPmid = ref.pmid?.trim();
+    if (cleanPmid && verifiedPMIDs.has(cleanPmid)) {
       return { ...ref, verified: true, verifiedBy: "pubmed" as const };
     }
-    const doi = !ref.pmid ? ref.doi || extractDoi(ref.url) : null;
-    if (doi && doiVerified.get(doi) === true) {
+    const doi = !ref.pmid ? normalizedRefDoi(ref) : null;
+    if (doi && doiVerified.get(doi.toLowerCase()) === true) {
       return { ...ref, verified: true, verifiedBy: "doi" as const };
     }
     if (!ref.pmid && !doi && ref.url && urlVerified.get(ref.url) === true) {

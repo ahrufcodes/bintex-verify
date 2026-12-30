@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { exaGetContents, exaSearch, findExaContent, groundClaimWithExa } from "../dist/exa.js";
+import { validateEvidenceMatch } from "../dist/evidence-match.js";
 
 test("exaSearch sends x-api-key and contents.highlights/text and parses structured results", async () => {
   let seenUrl = "";
@@ -119,4 +120,79 @@ test("exaSearch fails fast with clear error when EXA_API_KEY is missing", async 
     if (prev !== undefined) process.env.EXA_API_KEY = prev;
   });
   await assert.rejects(() => exaSearch("test claim"), /EXA_API_KEY is required/);
+});
+
+test("groundClaimWithExa passages split on omission markers so validateEvidenceMatch succeeds", async () => {
+  const longText = Array.from(
+    { length: 12 },
+    (_, i) =>
+      `Paragraph ${i}: ` +
+      (i === 0 || i === 10
+        ? "AlphaFold predicts protein structures with atomic accuracy for novel targets."
+        : "Unrelated filler text discussing scheduling logistics and administrative procedures.") +
+      " Additional filler sentence to span multiple chunks cleanly.".repeat(4)
+  ).join("\n\n");
+
+  const grounded = await groundClaimWithExa(
+    "AlphaFold predicts protein structures with atomic accuracy",
+    {
+      apiKey: "exa-secret",
+      maxCharacters: 1200,
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            results: [{ url: "https://example.org/p", title: "AlphaFold", text: longText }],
+          }),
+          { status: 200 }
+        ),
+    }
+  );
+
+  assert.ok(grounded.sources[0].excerpt.includes("[... source text omitted ...]"));
+  assert.ok(
+    grounded.sources[0].passages.every((p) => !p.quote.includes("[... source text omitted ...]"))
+  );
+  const checks = Object.fromEntries(
+    ["subject", "authority", "time", "population", "conditions"].map((k) => [
+      k,
+      { status: "matched", claimScope: "AlphaFold accuracy", sourceScope: "AlphaFold accuracy" },
+    ])
+  );
+  const validated = validateEvidenceMatch(
+    { checks, passages: [{ citationNumber: 1, passageId: grounded.sources[0].passages[0].id }] },
+    "SUPPORTED",
+    grounded.sources
+  );
+  assert.equal(validated.verdict, "SUPPORTED");
+});
+
+test("exaGetContents filters private/non-HTTP URLs and batches >25 public URLs", async () => {
+  const batchSizes = [];
+  const sentUrls = [];
+  const urls = [
+    "http://127.0.0.1:8080/secret",
+    "http://10.0.0.5/internal",
+    "data:text/plain,nope",
+    ...Array.from({ length: 30 }, (_, i) => `https://example.org/doc-${i}`),
+  ];
+
+  const map = await exaGetContents(urls, {
+    apiKey: "exa-secret",
+    fetchFn: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      batchSizes.push(body.urls.length);
+      sentUrls.push(...body.urls);
+      return new Response(
+        JSON.stringify({
+          results: body.urls.map((u) => ({ url: u, title: "Doc", text: "Content" })),
+        }),
+        { status: 200 }
+      );
+    },
+  });
+
+  assert.deepEqual(batchSizes, [25, 5]);
+  assert.equal(sentUrls.length, 30);
+  assert.ok(!sentUrls.some((u) => u.includes("127.0.0.1") || u.includes("10.0.0.5")));
+  assert.equal(findExaContent(map, "https://example.org/doc-29")?.title, "Doc");
 });

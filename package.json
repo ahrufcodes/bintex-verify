@@ -1,6 +1,6 @@
 {
   "name": "bintex-verify",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Open-source citation, paper/journal integrity, statistical forensics, and claim-grounding verification engine with native Exa Search & Contents support, CLI, MCP server, and GitHub Action.",
   "license": "Apache-2.0",
   "author": "Ahmad Rufai Yusuf",
@@ -49,6 +49,10 @@
     "./mcp": {
       "types": "./dist/mcp-server.d.ts",
       "import": "./dist/mcp-server.js"
+    },
+    "./cli": {
+      "types": "./dist/cli.d.ts",
+      "import": "./dist/cli.js"
     }
   },
   "bin": {
@@ -58,7 +62,6 @@
   "files": [
     "dist",
     "bin",
-    "action.yml",
     "LICENSE",
     "NOTICE",
     "README.md"

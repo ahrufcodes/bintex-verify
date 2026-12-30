@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { verifyReferences } from "../dist/citation-verifier.js";
+import {
+  batchVerifyPMIDs,
+  extractDoi,
+  verifyCitations,
+  verifyReferences,
+} from "../dist/citation-verifier.js";
 
 function ref(overrides) {
   return {
@@ -78,7 +83,7 @@ test("verifyReferences rescues HTTP 403 scholarly page via OpenAlex title->DOI f
     if (u.includes("sciencedirect.com/article/blocked")) {
       return new Response("", { status: 403 });
     }
-    if (u.includes("api.openalex.org/works?filter=title.search:")) {
+    if (u.includes("api.openalex.org/works?search=")) {
       return new Response(
         JSON.stringify({
           results: [
@@ -164,4 +169,92 @@ test("verifyReferences deduplicates repeated URLs and checks more than 24 links"
   const out = await verifyReferences(refs, { useExa: false });
   assert.equal(checked.size, 35);
   assert.equal(out.filter((r) => r.verified).length, 35);
+});
+
+test("verifyReferences blocks SSRF/data URLs and private redirects, and verifies DOI-only references", async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const fetched = [];
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    fetched.push(u);
+    if (u.includes("doi.org/api/handles/10.1038%2Fs41586-021-03819-2")) {
+      return new Response(JSON.stringify({ responseCode: 1 }), { status: 200 });
+    }
+    if (u === "https://public.example/hop") {
+      return new Response("", {
+        status: 302,
+        headers: { location: "http://127.0.0.1:9000/internal" },
+      });
+    }
+    return new Response("ok", { status: 200 });
+  };
+
+  const out = await verifyReferences(
+    [
+      { id: "doi-only", source: "crossref", title: "AlphaFold", doi: "doi: 10.1038/s41586-021-03819-2" },
+      { id: "data-url", source: "web", title: "Fake", url: "data:text/plain,fake" },
+      { id: "loopback", source: "web", title: "Local", url: "http://127.0.0.1:8080/admin" },
+      { id: "metadata", source: "web", title: "Meta", url: "http://169.254.169.254/latest/meta-data/" },
+      { id: "v4mapped", source: "web", title: "V6", url: "http://[::ffff:127.0.0.1]/" },
+      { id: "redirect-ssrf", source: "web", title: "Hop", url: "https://public.example/hop" },
+    ],
+    { useExa: false }
+  );
+
+  assert.equal(out[0].verified, true);
+  assert.equal(out[0].verifiedBy, "doi");
+  for (const blocked of out.slice(1)) {
+    assert.equal(blocked.verified, false, blocked.id);
+  }
+  assert.ok(!fetched.some((u) => u.includes("127.0.0.1") || u.includes("169.254.169.254") || u.startsWith("data:")));
+  assert.equal(extractDoi("doi: 10.1016/S0140-6736(97)11096-0"), "10.1016/S0140-6736(97)11096-0");
+});
+
+test("verifyCitations ignores random 7-9 digit numbers and batchVerifyPMIDs rejects query-parameter injection", async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const urls = [];
+  globalThis.fetch = async (url) => {
+    urls.push(String(url));
+    return new Response(
+      JSON.stringify({ result: { uids: ["34265844"], "34265844": { title: "AlphaFold" } } }),
+      { status: 200 }
+    );
+  };
+
+  const findings = await verifyCitations([
+    {
+      id: "f1",
+      type: "stat",
+      title: "Budget",
+      description: "d",
+      score: 1,
+      evidence: [
+        {
+          source: "web",
+          sourceLabel: "Web",
+          content: "Market reached $10000000 in 2025 (ID 999999999); see PMID: 34265844.",
+          confidence: 0.9,
+        },
+      ],
+    },
+  ]);
+
+  assert.equal(findings[0].verification.citationsTotal, 1);
+  assert.equal(findings[0].verification.citationsVerified, 1);
+  assert.equal(urls.length, 1);
+  assert.ok(urls[0].includes("id=34265844&"));
+
+  // Query-parameter injection attempt must be dropped before fetching
+  urls.length = 0;
+  const injected = await batchVerifyPMIDs(["12345&retmode=xml", "not-a-pmid"]);
+  assert.equal(injected.size, 0);
+  assert.equal(urls.length, 0);
 });

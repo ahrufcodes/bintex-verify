@@ -11,13 +11,15 @@
  *      returning clean verbatim page text for downstream claim verification.
  */
 
-import { abstractFromInvertedIndex } from "./source-excerpts.js";
+import { abstractFromInvertedIndex, decodeEntities } from "./source-excerpts.js";
 import {
   exaGetContents,
   findExaContent,
   isExaConfigured,
   type ExaClientOptions,
 } from "./exa.js";
+import { DEFAULT_USER_AGENT } from "./version.js";
+import { cancelResponseBody, isSafePublicHttpUrl, safeFetch } from "./net-safety.js";
 
 export type BibliographicSeverity =
   | "verified"
@@ -84,8 +86,6 @@ export interface BibliographicAuditOptions {
   mailto?: string;
 }
 
-const DEFAULT_USER_AGENT =
-  "bintex-verify/0.2.0 (https://github.com/ahrufcodes/bintex-verify; mailto:support@bintex.life)";
 const DEFAULT_MAILTO = "support@bintex.life";
 const LOOKUP_TIMEOUT_MS = 6500;
 const AUDIT_CONCURRENCY = 3;
@@ -115,32 +115,102 @@ const KNOWN_VENUE_ALIASES: Array<[RegExp, string]> = [
 // Pure extraction, normalization & scoring helpers
 // ============================================================================
 
+const ARXIV_ID_CORE =
+  "(?:\\d{4}\\.\\d{4,5}|[a-z-]+(?:\\.[a-z]{2})?\\/\\d{7})";
+const ARXIV_URL_RE = new RegExp(
+  `arxiv\\.org\\/(?:abs|pdf|html)\\/(${ARXIV_ID_CORE})(?:v\\d+)?(?:\\.pdf)?(?=$|[\\s"'<>)\\]},;?#])`,
+  "i"
+);
+const ARXIV_EXPLICIT_RE = new RegExp(
+  `\\barxiv[:\\s]+(${ARXIV_ID_CORE})(?:v\\d+)?(?=$|[\\s"'<>)\\]},;.?#])`,
+  "i"
+);
+
 export function extractArxivIdFromText(text: string | undefined | null): string | null {
   if (!text) return null;
-  const urlMatch = text.match(/arxiv\.org\/(?:abs|pdf)\/(\d{4}\.\d{4,5})(?:v\d+)?/i);
+  const urlMatch = text.match(ARXIV_URL_RE);
   if (urlMatch) return urlMatch[1];
-  const explicitMatch = text.match(/\barxiv[:\s]+(\d{4}\.\d{4,5})(?:v\d+)?\b/i);
+  const explicitMatch = text.match(ARXIV_EXPLICIT_RE);
   if (explicitMatch) return explicitMatch[1];
   return null;
 }
 
-export function extractDoiFromText(text: string | undefined | null): string | null {
-  if (!text) return null;
-  const m = text.match(/(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)?(10\.\d{4,9}\/[^\s"<>\]}]+)/i);
-  if (m) {
-    let doi = m[1].replace(/[.,;:'"\]}]+$/, "");
-    // Preserve balanced internal parentheses (e.g. Elsevier PII DOIs like 10.1016/S0140-6736(97)11096-0)
-    // while stripping unmatched enclosing closing parens from prose like "(10.1038/...)".
-    while (doi.endsWith(")")) {
-      const opens = (doi.match(/\(/g) ?? []).length;
-      const closes = (doi.match(/\)/g) ?? []).length;
-      if (closes > opens) {
-        doi = doi.slice(0, -1).replace(/[.,;:'"\]}]+$/, "");
-      } else {
+/**
+ * Forward-scan a DOI candidate starting at `10.xxxx/...`, keeping balanced
+ * internal parentheses/brackets (Elsevier PII, JSTOR/AMS) and SICI `<digits...>`
+ * segments while stopping cleanly at the first unmatched enclosing delimiter,
+ * query string, fragment, or prose punctuation.
+ */
+function scanBalancedDoi(candidate: string): string {
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let end = candidate.length;
+
+  for (let i = 0; i < candidate.length; i++) {
+    const ch = candidate[i];
+    if (/\s/.test(ch) || ch === '"' || ch === "'" || ch === "?" || ch === "#") {
+      end = i;
+      break;
+    }
+    if (ch === "(") {
+      parenDepth++;
+    } else if (ch === ")") {
+      if (parenDepth === 0) {
+        end = i;
         break;
       }
+      parenDepth--;
+    } else if (ch === "[") {
+      bracketDepth++;
+    } else if (ch === "]") {
+      if (bracketDepth === 0) {
+        end = i;
+        break;
+      }
+      bracketDepth--;
+    } else if (ch === "{") {
+      braceDepth++;
+    } else if (ch === "}") {
+      if (braceDepth === 0) {
+        end = i;
+        break;
+      }
+      braceDepth--;
+    } else if (ch === "<") {
+      // Allow Wiley/AMS/JSTOR SICI internal angle-bracket segments (e.g. <1661::AID-SIM968>)
+      const sici = candidate.slice(i).match(/^<\d[^<>\s"']*>/);
+      if (sici) {
+        i += sici[0].length - 1;
+      } else {
+        end = i;
+        break;
+      }
+    } else if (ch === ">") {
+      end = i;
+      break;
     }
-    return doi;
+  }
+
+  let doi = candidate.slice(0, end).replace(/[.,;:]+$/, "");
+  // Trim trailing unbalanced opening delimiters left by broken punctuation
+  while (doi.endsWith("(") || doi.endsWith("[") || doi.endsWith("{")) {
+    doi = doi.slice(0, -1).replace(/[.,;:]+$/, "");
+  }
+  return doi;
+}
+
+export function extractDoiFromText(text: string | undefined | null): string | null {
+  if (!text) return null;
+  const m = text.match(
+    /(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*|(?<![0-9A-Za-z.$]))(10\.\d{4,9}\/\S+)/i
+  );
+  if (m) {
+    const doi = scanBalancedDoi(m[1]);
+    const slashIdx = doi.indexOf("/");
+    if (slashIdx !== -1 && doi.length > slashIdx + 1) {
+      return doi;
+    }
   }
   const arxivId = extractArxivIdFromText(text);
   if (arxivId) return `10.48550/arXiv.${arxivId}`;
@@ -149,17 +219,60 @@ export function extractDoiFromText(text: string | undefined | null): string | nu
 
 export function extractPmidFromText(text: string | undefined | null): string | null {
   if (!text) return null;
-  const urlMatch = text.match(/pubmed\.ncbi\.nlm\.nih\.gov\/(\d{6,9})/i);
+  const urlMatch = text.match(
+    /(?:pubmed\.ncbi\.nlm\.nih\.gov|ncbi\.nlm\.nih\.gov\/pubmed)\/(\d{1,9})(?=$|[/?#\s"'<>)\]},;.])/i
+  );
   if (urlMatch) return urlMatch[1];
-  const explicitMatch = text.match(/\bPMID[:\s#]*(\d{6,9})\b/i);
+  const explicitMatch = text.match(/\bPMID[:\s#]*(\d{1,9})\b/i);
   if (explicitMatch) return explicitMatch[1];
   return null;
 }
 
 export function extractUrlFromText(text: string | undefined | null): string | null {
   if (!text) return null;
-  const m = text.match(/https?:\/\/[^\s"<>\]})]+/i);
-  return m ? m[0].replace(/[.,;:'")\]}]+$/, "") : null;
+  const m = text.match(/https?:\/\/\S+/i);
+  if (!m) return null;
+  const raw = m[0];
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let end = raw.length;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '"' || ch === "'" || ch === "<" || ch === ">" || ch === "}") {
+      end = i;
+      break;
+    }
+    if (ch === "(") {
+      parenDepth++;
+    } else if (ch === ")") {
+      if (parenDepth === 0) {
+        end = i;
+        break;
+      }
+      parenDepth--;
+    } else if (ch === "[") {
+      bracketDepth++;
+    } else if (ch === "]") {
+      if (bracketDepth === 0) {
+        end = i;
+        break;
+      }
+      bracketDepth--;
+    }
+  }
+
+  let url = raw.slice(0, end).replace(/[.,;:'"]+$/, "");
+  while (url.endsWith(")")) {
+    const opens = (url.match(/\(/g) ?? []).length;
+    const closes = (url.match(/\)/g) ?? []).length;
+    if (closes > opens) {
+      url = url.slice(0, -1).replace(/[.,;:'"]+$/, "");
+    } else {
+      break;
+    }
+  }
+  return url || null;
 }
 
 function stripAccents(value: string): string {
@@ -170,7 +283,7 @@ function normalizeTitle(value: string | undefined | null): string {
   if (!value) return "";
   return stripAccents(value)
     .toLowerCase()
-    .replace(/<[^>]+>/g, " ")
+    .replace(/<[^<>]+>/g, " ")
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
 }
@@ -192,7 +305,9 @@ export function titleSimilarity(
   if (na === nb) return 1;
   if (Math.min(na.length, nb.length) >= 20 && (na.includes(nb) || nb.includes(na))) {
     const ratio = Math.min(na.length, nb.length) / Math.max(na.length, nb.length);
-    return Math.max(0.88, ratio);
+    if (ratio >= 0.65) {
+      return Math.max(0.88, ratio);
+    }
   }
   const ta = new Set(titleTokens(a));
   const tb = new Set(titleTokens(b));
@@ -226,6 +341,14 @@ export function extractSurnames(authors: string | string[] | undefined | null): 
             }
             return paired;
           }
+          // Handle BibTeX / APA single-author "Surname, Given [M.]" chunks
+          if (
+            commaParts.length === 2 &&
+            !/\s/.test(commaParts[0]) &&
+            /^[A-Z][a-zA-Z.'-]*(?:\s+[A-Z][a-zA-Z.'-]*){0,2}$/.test(commaParts[1])
+          ) {
+            return [commaParts[0]];
+          }
           return commaParts;
         });
 
@@ -240,7 +363,9 @@ export function extractSurnames(authors: string | string[] | undefined | null): 
     const parts = clean.split(/\s+/).filter(Boolean);
     if (parts.length === 0) continue;
     let candidate = parts[parts.length - 1];
-    if (candidate.length <= 2 && parts.length >= 2) {
+    // Swap to first token ONLY for uppercase trailing initials (e.g. "Jumper J", "Jumper JM"),
+    // NOT mixed-case 2-letter surnames like "Wei Li" or "Jie Wu".
+    if (/^[A-Z]{1,2}$/.test(candidate) && parts.length >= 2) {
       candidate = parts[0];
     }
     const lower = candidate.toLowerCase();
@@ -279,7 +404,20 @@ function venuesCompatible(
   return shared >= 1;
 }
 
-/** Parse a raw bibliography line (Vancouver / APA / MLA / numbered) into structured fields. */
+function splitReferenceSegments(text: string): string[] {
+  // Protect leading initials (e.g. "A. Vaswani, N. Shazeer") from being treated as sentence breaks,
+  // while still allowing trailing Vancouver initials like "Pritzel A. Title..." to split.
+  const protectedText = text.replace(
+    /(^|[,;&]\s+|\band\s+|\b[A-Z]\.\s+)([A-Z])\.\s+(?=[A-Z])/g,
+    "$1$2__INIT__ "
+  );
+  return protectedText
+    .split(/(?<=[.?!])\s+/)
+    .map((p) => p.replace(/__INIT__/g, ".").trim())
+    .filter(Boolean);
+}
+
+/** Parse a raw bibliography line (Vancouver / APA / MLA / IEEE / numbered) into structured fields. */
 export function parseReferenceString(raw: string): Omit<BibliographicAuditInput, "id"> {
   const trimmed = raw.trim();
   const doi = extractDoiFromText(trimmed) ?? undefined;
@@ -287,10 +425,19 @@ export function parseReferenceString(raw: string): Omit<BibliographicAuditInput,
   const url = extractUrlFromText(trimmed) ?? undefined;
 
   let body = trimmed.replace(/^(?:\[\d+\]|\d+[.)])\s*/, "").trim();
-  // Strip trailing URL / DOI / PMID / arXiv tokens so title/journal parsing stays clean
+  // Strip URL / DOI / PMID / arXiv tokens cleanly without leaving trailing slashes or unmatched parens
   body = body
-    .replace(/\b(?:https?:\/\/\S+|doi:\s*\S+|PMID[:\s#]*\d+|arXiv[:\s]+\d{4}\.\d{4,5}(?:v\d+)?)\b/gi, "")
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/\bdoi:\s*\S+/gi, "")
+    .replace(/(?<![0-9A-Za-z.$])10\.\d{4,9}\/\S+/gi, "")
+    .replace(/\bPMID[:\s#]*\d{1,9}\b\.?/gi, "")
+    .replace(
+      new RegExp(`\\barXiv[:\\s]+${ARXIV_ID_CORE}(?:v\\d+)?\\b\\.?`, "gi"),
+      ""
+    )
+    .replace(/\(\s*\)|\[\s*\]/g, "")
     .replace(/\s+/g, " ")
+    .replace(/[\s,;:]+$/, "")
     .trim();
 
   const yearMatches = Array.from(body.matchAll(/\b((?:19|20)\d{2})[a-z]?\b/g));
@@ -309,10 +456,15 @@ export function parseReferenceString(raw: string): Omit<BibliographicAuditInput,
       title = quoteMatch[1].trim();
       journal = quoteMatch[2].replace(/^In\s+/i, "").split(/[,;(:]|\d/)[0]?.trim() || undefined;
     } else {
-      const parts = rest.split(/\.\s+/).map((p) => p.trim()).filter(Boolean);
+      const parts = splitReferenceSegments(rest);
       title = parts[0]?.replace(/\.$/, "").trim() || undefined;
       if (parts[1]) {
-        journal = parts[1].replace(/^In\s+/i, "").split(/[,;(:]|\d/)[0]?.trim() || undefined;
+        journal =
+          parts[1]
+            .replace(/^In\s+/i, "")
+            .split(/[,;(:]|\d/)[0]
+            ?.replace(/\.$/, "")
+            .trim() || undefined;
       }
     }
   } else {
@@ -323,19 +475,20 @@ export function parseReferenceString(raw: string): Omit<BibliographicAuditInput,
       const tail = quoted[3].replace(/\b(?:19|20)\d{2}\b/g, "").trim();
       journal = tail.split(/[,;(:]|\d/)[0]?.replace(/\.$/, "").trim() || undefined;
     } else {
-      const segments = body.split(/\.\s+/).map((p) => p.trim()).filter(Boolean);
+      const segments = splitReferenceSegments(body);
       if (segments.length >= 2) {
-        authors = segments[0];
+        authors = segments[0].replace(/\.$/, "").trim();
         title = segments[1].replace(/\.$/, "").trim();
         if (segments[2]) {
           journal =
             segments[2]
               .replace(/\b(?:19|20)\d{2}\b/g, "")
               .split(/[,;(:]|\d/)[0]
-              ?.trim() || undefined;
+              ?.replace(/\.$/, "")
+              .trim() || undefined;
         }
       } else if (segments.length === 1) {
-        title = segments[0].replace(/\b(?:19|20)\d{2}\b/g, "").trim() || undefined;
+        title = segments[0].replace(/\b(?:19|20)\d{2}\b/g, "").replace(/\.$/, "").trim() || undefined;
       }
     }
   }
@@ -463,16 +616,28 @@ export function compareMetadataToCanonical(
         found: input.authors || "",
         message: `Authors do not match the matched publication (${canonical.authorSummary || canonical.authors[0]}).`,
       });
-    } else if (!firstMatches && canonicalSet.has(inputSurnames[0])) {
-      discrepancies.push({
-        field: "authors",
-        severity: "minor",
-        expected: canonical.authorSummary || canonical.authors[0],
-        found: input.authors || "",
-        message: `First author is ${canonical.authors[0]} (draft leads with ${
-          input.authors?.split(/[,;]/)[0]?.trim() || inputSurnames[0]
-        }).`,
-      });
+    } else if (!firstMatches) {
+      if (canonicalSet.has(inputSurnames[0])) {
+        discrepancies.push({
+          field: "authors",
+          severity: "minor",
+          expected: canonical.authorSummary || canonical.authors[0],
+          found: input.authors || "",
+          message: `First author is ${canonical.authors[0]} (draft leads with ${
+            input.authors?.split(/[,;]/)[0]?.trim() || inputSurnames[0]
+          }).`,
+        });
+      } else {
+        discrepancies.push({
+          field: "authors",
+          severity: "major",
+          expected: canonical.authorSummary || canonical.authors[0],
+          found: input.authors || "",
+          message: `First author (${
+            input.authors?.split(/[,;]/)[0]?.trim() || inputSurnames[0]
+          }) is not listed on the matched publication (${canonical.authorSummary || canonical.authors[0]}).`,
+        });
+      }
     }
   }
 
@@ -485,6 +650,27 @@ export function compareMetadataToCanonical(
       found: input.journal,
       message: `Venue is "${canonical.journal}" (draft lists "${input.journal}").`,
     });
+  }
+
+  // 5. DOI consistency check when matched via another identifier (e.g. PMID)
+  if (
+    input.doi &&
+    canonical.doi &&
+    options.suppliedIdentifierNotFound?.field !== "doi"
+  ) {
+    const normInputDoi = (extractDoiFromText(input.doi) ?? input.doi).trim().toLowerCase();
+    const normCanonicalDoi = (extractDoiFromText(canonical.doi) ?? canonical.doi)
+      .trim()
+      .toLowerCase();
+    if (normInputDoi && normCanonicalDoi && normInputDoi !== normCanonicalDoi) {
+      discrepancies.push({
+        field: "doi",
+        severity: "major",
+        expected: canonical.doi,
+        found: input.doi,
+        message: `DOI ${input.doi} does not match the registered DOI (${canonical.doi}).`,
+      });
+    }
   }
 
   const hasMajor = discrepancies.some((d) => d.severity === "major");
@@ -511,16 +697,37 @@ interface FetchResult<T> {
   data?: T;
 }
 
+function stripJatsTitleElements(raw: string): string {
+  const lower = raw.toLowerCase();
+  let out = "";
+  let pos = 0;
+  while (pos < raw.length) {
+    const open = lower.indexOf("<jats:title", pos);
+    if (open === -1) {
+      out += raw.slice(pos);
+      break;
+    }
+    const openEnd = raw.indexOf(">", open + 11);
+    if (openEnd === -1) {
+      out += raw.slice(pos);
+      break;
+    }
+    const close = lower.indexOf("</jats:title>", openEnd + 1);
+    if (close === -1) {
+      out += raw.slice(pos);
+      break;
+    }
+    out += raw.slice(pos, open) + " ";
+    pos = close + 13;
+  }
+  return out;
+}
+
 function stripJatsMarkup(raw: string | undefined | null): string | undefined {
   if (!raw) return undefined;
-  const cleaned = raw
-    .replace(/<jats:title[^>]*>[\s\S]*?<\/jats:title>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
+  const cleaned = decodeEntities(
+    stripJatsTitleElements(raw).replace(/<[^<>]+>/g, " ")
+  )
     .replace(/\s+/g, " ")
     .trim();
   return cleaned ? cleaned.slice(0, 2200) : undefined;
@@ -612,20 +819,97 @@ function mapOpenAlexWork(work: OpenAlexWork): CanonicalCitationRecord | null {
   };
 }
 
+const NATIVE_FETCH = globalThis.fetch;
+const RETRYABLE_REGISTRY_STATUSES = new Set([429, 502, 503, 504]);
+const MAX_REGISTRY_RETRIES = 2;
+const CROSSREF_SEARCH_MIN_INTERVAL_MS = 180;
+
+let crossRefSearchQueue: Promise<void> = Promise.resolve();
+let lastCrossRefSearchAt = 0;
+
+function sleep(ms: number): Promise<void> {
+  return ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve();
+}
+
+function parseRetryAfterMs(header: string | null): number | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(4000, Math.round(seconds * 1000));
+  }
+  const timestamp = Date.parse(trimmed);
+  if (Number.isFinite(timestamp)) {
+    const delta = timestamp - Date.now();
+    if (delta > 0) return Math.min(4000, delta);
+  }
+  return null;
+}
+
+async function scheduleCrossRefSearchSlot<T>(task: () => Promise<T>): Promise<T> {
+  if (globalThis.fetch !== NATIVE_FETCH) return task();
+  let release!: () => void;
+  const prev = crossRefSearchQueue;
+  crossRefSearchQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    const waitMs = Math.max(
+      0,
+      lastCrossRefSearchAt + CROSSREF_SEARCH_MIN_INTERVAL_MS - Date.now()
+    );
+    if (waitMs > 0) await sleep(waitMs);
+    lastCrossRefSearchAt = Date.now();
+    return await task();
+  } finally {
+    release();
+  }
+}
+
+async function fetchRegistryResponse(
+  url: string,
+  options: { timeoutMs?: number; maxRetries?: number } = {}
+): Promise<Response> {
+  const timeoutMs = options.timeoutMs ?? LOOKUP_TIMEOUT_MS;
+  const maxRetries = options.maxRetries ?? MAX_REGISTRY_RETRIES;
+  const isMocked = globalThis.fetch !== NATIVE_FETCH;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const res = await fetch(url, {
+      headers: { "User-Agent": DEFAULT_USER_AGENT, Accept: "application/json" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!RETRYABLE_REGISTRY_STATUSES.has(res.status) || attempt === maxRetries) {
+      return res;
+    }
+    const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
+    await cancelResponseBody(res);
+    if (!isMocked) {
+      const backoffMs =
+        retryAfterMs ?? 500 * (attempt + 1) + Math.floor(Math.random() * 250);
+      await sleep(backoffMs);
+    }
+  }
+  throw new Error("Unreachable retry loop state");
+}
+
 async function lookupCrossRefByDoi(
   doi: string,
   mailto = DEFAULT_MAILTO
 ): Promise<FetchResult<CanonicalCitationRecord>> {
   try {
-    const res = await fetch(
-      `https://api.crossref.org/works/${encodeURIComponent(doi)}?mailto=${encodeURIComponent(mailto)}`,
-      {
-        headers: { "User-Agent": DEFAULT_USER_AGENT, Accept: "application/json" },
-        signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
-      }
+    const res = await fetchRegistryResponse(
+      `https://api.crossref.org/works/${encodeURIComponent(doi)}?mailto=${encodeURIComponent(mailto)}`
     );
-    if (res.status === 404) return { kind: "not_found" };
-    if (!res.ok) return { kind: "error" };
+    if (res.status === 404) {
+      await cancelResponseBody(res);
+      return { kind: "not_found" };
+    }
+    if (!res.ok) {
+      await cancelResponseBody(res);
+      return { kind: "error" };
+    }
     const json = (await res.json()) as { message?: CrossRefWork };
     const record = json.message ? mapCrossRefWork(json.message) : null;
     return record ? { kind: "found", data: record } : { kind: "not_found" };
@@ -646,12 +930,15 @@ async function lookupOpenAlexByDoi(
       `https://api.openalex.org/works/doi:${encodeURIComponent(doi)}` +
       `?select=${select}&mailto=${encodeURIComponent(mailto)}` +
       (key ? `&api_key=${encodeURIComponent(key)}` : "");
-    const res = await fetch(url, {
-      headers: { "User-Agent": DEFAULT_USER_AGENT, Accept: "application/json" },
-      signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
-    });
-    if (res.status === 404) return { kind: "not_found" };
-    if (!res.ok) return { kind: "error" };
+    const res = await fetchRegistryResponse(url);
+    if (res.status === 404) {
+      await cancelResponseBody(res);
+      return { kind: "not_found" };
+    }
+    if (!res.ok) {
+      await cancelResponseBody(res);
+      return { kind: "error" };
+    }
     const work = (await res.json()) as OpenAlexWork;
     const record = mapOpenAlexWork(work);
     return record ? { kind: "found", data: record } : { kind: "not_found" };
@@ -662,14 +949,13 @@ async function lookupOpenAlexByDoi(
 
 async function lookupPubMedByPmid(pmid: string): Promise<FetchResult<CanonicalCitationRecord>> {
   try {
-    const res = await fetch(
-      `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&id=${encodeURIComponent(pmid)}&retmode=json`,
-      {
-        headers: { "User-Agent": DEFAULT_USER_AGENT, Accept: "application/json" },
-        signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
-      }
+    const res = await fetchRegistryResponse(
+      `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&id=${encodeURIComponent(pmid)}&retmode=json`
     );
-    if (!res.ok) return { kind: "error" };
+    if (!res.ok) {
+      await cancelResponseBody(res);
+      return { kind: "error" };
+    }
     const json = (await res.json()) as {
       result?: { uids?: string[]; [uid: string]: unknown };
     };
@@ -723,11 +1009,11 @@ async function searchOpenAlexWorks(
       `https://api.openalex.org/works?search=${encodeURIComponent(trimmed)}&per_page=3` +
       `&select=${select}&mailto=${encodeURIComponent(mailto)}` +
       (key ? `&api_key=${encodeURIComponent(key)}` : "");
-    const res = await fetch(url, {
-      headers: { "User-Agent": DEFAULT_USER_AGENT, Accept: "application/json" },
-      signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
-    });
-    if (!res.ok) return { kind: "error" };
+    const res = await fetchRegistryResponse(url);
+    if (!res.ok) {
+      await cancelResponseBody(res);
+      return { kind: "error" };
+    }
     const json = (await res.json()) as { results?: OpenAlexWork[] };
     const mapped = (json.results ?? [])
       .map(mapOpenAlexWork)
@@ -748,11 +1034,11 @@ async function searchCrossRefWorks(
     const url = `https://api.crossref.org/works?query.bibliographic=${encodeURIComponent(
       trimmed
     )}&rows=3&mailto=${encodeURIComponent(mailto)}`;
-    const res = await fetch(url, {
-      headers: { "User-Agent": DEFAULT_USER_AGENT, Accept: "application/json" },
-      signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
-    });
-    if (!res.ok) return { kind: "error" };
+    const res = await scheduleCrossRefSearchSlot(() => fetchRegistryResponse(url));
+    if (!res.ok) {
+      await cancelResponseBody(res);
+      return { kind: "error" };
+    }
     const json = (await res.json()) as { message?: { items?: CrossRefWork[] } };
     const mapped = (json.message?.items ?? [])
       .map(mapCrossRefWork)
@@ -764,20 +1050,26 @@ async function searchCrossRefWorks(
 }
 
 async function checkWebUrlReachable(url: string): Promise<boolean> {
+  if (!isSafePublicHttpUrl(url)) return false;
   try {
-    let res = await fetch(url, {
+    let res = await safeFetch(url, {
       method: "HEAD",
-      redirect: "follow",
-      signal: AbortSignal.timeout(5000),
+      timeoutMs: 5000,
+      headers: { "User-Agent": DEFAULT_USER_AGENT },
     });
-    if (res.status === 405 || res.status === 501) {
-      res = await fetch(url, {
+    const status = res.status;
+    await cancelResponseBody(res);
+    if (status === 405 || status === 501) {
+      res = await safeFetch(url, {
         method: "GET",
-        redirect: "follow",
-        signal: AbortSignal.timeout(5000),
+        timeoutMs: 5000,
+        headers: { "User-Agent": DEFAULT_USER_AGENT },
       });
+      const getStatus = res.status;
+      await cancelResponseBody(res);
+      return getStatus >= 200 && getStatus < 300;
     }
-    return res.status >= 200 && res.status < 300;
+    return status >= 200 && status < 300;
   } catch {
     return false;
   }
@@ -839,11 +1131,27 @@ export async function auditSingleReference(
 ): Promise<BibliographicAuditResult> {
   const mailto = options.mailto || DEFAULT_MAILTO;
   const parsed = rawInput.rawText ? parseReferenceString(rawInput.rawText) : {};
+  const definedRawInput: Partial<BibliographicAuditInput> = {};
+  for (const [k, v] of Object.entries(rawInput)) {
+    if (v !== undefined) {
+      (definedRawInput as Record<string, unknown>)[k] = v;
+    }
+  }
+  const normalizedRawDoi = rawInput.doi
+    ? (extractDoiFromText(rawInput.doi) ?? rawInput.doi.trim()) || undefined
+    : undefined;
+  const normalizedRawPmid = rawInput.pmid
+    ? (extractPmidFromText(rawInput.pmid) ??
+        (/^\d{1,9}$/.test(rawInput.pmid.trim()) ? rawInput.pmid.trim() : rawInput.pmid.trim())) ||
+      undefined
+    : undefined;
+
   const input: BibliographicAuditInput = {
     ...parsed,
-    ...rawInput,
-    doi: rawInput.doi || extractDoiFromText(rawInput.url) || parsed.doi,
-    pmid: rawInput.pmid || extractPmidFromText(rawInput.url) || parsed.pmid,
+    ...definedRawInput,
+    id: rawInput.id,
+    doi: normalizedRawDoi || extractDoiFromText(rawInput.url) || parsed.doi,
+    pmid: normalizedRawPmid || extractPmidFromText(rawInput.url) || parsed.pmid,
     url: rawInput.url || parsed.url,
   };
 
@@ -866,6 +1174,15 @@ export async function auditSingleReference(
             abstract: oa.data.abstract ?? canonical.abstract,
             oaPdfUrl: oa.data.oaPdfUrl ?? canonical.oaPdfUrl,
           };
+        }
+      } else if (!canonical.doi && input.doi) {
+        // PubMed record lacks a DOI, but the draft supplied one — verify it exists.
+        const cr = await lookupCrossRefByDoi(input.doi, mailto);
+        if (cr.kind === "not_found") {
+          const oa = await lookupOpenAlexByDoi(input.doi, mailto);
+          if (oa.kind === "not_found") {
+            suppliedIdentifierNotFound = { field: "doi", value: input.doi };
+          }
         }
       }
     } else if (pm.kind === "not_found") {
@@ -917,8 +1234,10 @@ export async function auditSingleReference(
     .trim();
 
   if (!canonical && searchQuery.length >= 10) {
+    const openAlexQuery =
+      input.title && input.title.trim().length >= 8 ? input.title : searchQuery;
     const [oaSearch, crSearch] = await Promise.all([
-      searchOpenAlexWorks(input.title || searchQuery, mailto),
+      searchOpenAlexWorks(openAlexQuery, mailto),
       searchCrossRefWorks(searchQuery, mailto),
     ]);
     const candidates: CanonicalCitationRecord[] = [];
@@ -989,7 +1308,8 @@ export async function auditSingleReference(
 
   // 5. Non-scholarly URL fallback: prefer Exa Contents when enabled (extracts verbatim page text too!)
   if (input.url && !input.doi && !input.pmid) {
-    const useExa = options.useExa !== false && isExaConfigured(options.exa);
+    const safeUrl = isSafePublicHttpUrl(input.url);
+    const useExa = safeUrl && options.useExa !== false && isExaConfigured(options.exa);
     if (useExa) {
       const exaContents = await exaGetContents([input.url], {
         ...options.exa,
@@ -1020,7 +1340,7 @@ export async function auditSingleReference(
       }
     }
 
-    const ok = await checkWebUrlReachable(input.url);
+    const ok = safeUrl ? await checkWebUrlReachable(input.url) : false;
     if (ok) {
       return {
         id: input.id,
@@ -1051,21 +1371,22 @@ export async function auditSingleReference(
         {
           field: "existence",
           severity: "major",
-          expected: "Reachable URL (HTTP 2xx or Exa indexed content)",
+          expected: "Reachable public HTTP(S) URL or Exa indexed content",
           found: input.url,
-          message:
-            "The cited URL could not be reached and no matching paper was found in CrossRef or OpenAlex.",
+          message: safeUrl
+            ? "The cited URL could not be reached and no matching paper was found in CrossRef or OpenAlex."
+            : "The cited URL uses a disallowed scheme or private/local host and was not fetched.",
         },
       ],
       canonical: null,
     };
   }
 
-  // 6. Upstream reachable, looked academic, zero match -> major inconsistency
+  // 6. All queried upstreams responded cleanly (no partial outage), looked academic, zero match -> major inconsistency
   const looksAcademic = Boolean(
     input.title && input.title.length >= 16 && (input.authors || input.year || input.journal)
   );
-  if (anyUpstreamResponded && looksAcademic) {
+  if (anyUpstreamResponded && !sawUpstreamError && looksAcademic) {
     return {
       id: input.id,
       label: input.label,
@@ -1103,7 +1424,7 @@ export async function auditSingleReference(
             expected: "Registry response",
             found: "Upstream timeout",
             message:
-              "CrossRef and OpenAlex did not respond in time; retry to verify this reference.",
+              "One or more registries (CrossRef/OpenAlex/PubMed) did not respond cleanly; retry to verify this reference.",
           },
         ]
       : [],
@@ -1116,13 +1437,23 @@ export async function auditBibliographicReferences(
   inputs: BibliographicAuditInput[],
   options: BibliographicAuditOptions = {}
 ): Promise<BibliographicAuditResult[]> {
-  const maxItems = Math.min(inputs.length, options.maxItems ?? 30);
-  const sliced = inputs.slice(0, maxItems);
-  const results = new Array<BibliographicAuditResult>(sliced.length);
-  const workerCount = Math.min(
-    options.concurrency ?? AUDIT_CONCURRENCY,
-    Math.max(1, sliced.length)
+  const rawMax = options.maxItems;
+  const maxItems = Math.max(
+    0,
+    Math.min(
+      inputs.length,
+      rawMax !== undefined && Number.isFinite(rawMax) ? Math.floor(rawMax) : 30
+    )
   );
+  const sliced = inputs.slice(0, maxItems);
+  if (sliced.length === 0) return [];
+  const results = new Array<BibliographicAuditResult>(sliced.length);
+  const rawConc = options.concurrency;
+  const safeConc = Math.max(
+    1,
+    rawConc !== undefined && Number.isFinite(rawConc) ? Math.floor(rawConc) : AUDIT_CONCURRENCY
+  );
+  const workerCount = Math.min(safeConc, sliced.length);
   let cursor = 0;
 
   await Promise.all(

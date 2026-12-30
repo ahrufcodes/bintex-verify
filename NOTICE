@@ -24,8 +24,8 @@ contamination, venue retraction rates and volume spikes), live web grounding
 and post-publication scrutiny lookup (via Exa Search & Contents or direct
 HTTP), deterministic statistical forensics (Statcheck p-value recomputation and
 GRIM granularity checks), verbatim text fingerprinting (curated tortured
-phrases and literal LLM copy-paste leftovers), deterministic verbatim-quote
-provenance checks, and scale-invariant evidence confidence scoring.
+phrases and verbatim phrases commonly emitted by LLM interfaces), deterministic
+verbatim-quote provenance checks, and scale-invariant evidence confidence scoring.
 
 Automated signals surface objective facts for human expert review and never
 constitute an accusation of misconduct. Automated checks do not replace human

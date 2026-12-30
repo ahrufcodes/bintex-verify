@@ -75,7 +75,7 @@ const report = await runCitationCheck({
 ### 4. GitHub Action with Exa
 
 ```yaml
-- uses: ahrufcodes/bintex-verify@v0.2.0
+- uses: ahrufcodes/bintex-verify@v0.2.1
   with:
     file: paper/main.tex
     bib: paper/references.bib

@@ -5,6 +5,7 @@ import {
   computeSourcesConfidence,
   EVIDENCE_CONFIDENCE_FORMULA_VERSION,
 } from "../dist/evidence-confidence.js";
+import { sourceDomain } from "../dist/source-provenance.js";
 
 function claim(overrides = {}) {
   return {
@@ -121,4 +122,34 @@ test("computeSourcesConfidence rewards verified diverse bibliographies", () => {
   ]);
   assert.equal(score.score, 100);
   assert.equal(score.level, "High");
+});
+
+test("unchecked SUPPORTED claims get zero support credit and all-synthesis audits return unavailable", () => {
+  const unchecked = computeEvidenceConfidence({
+    claimAudit: audit([
+      claim({
+        centrality: "supplementary",
+        cited: false,
+        checked: false,
+        status: "supported",
+        verdict: "SUPPORTED",
+      }),
+    ]),
+    references: refs,
+  });
+  assert.equal(unchecked.components.find((c) => c.key === "claimSupport")?.value, 0);
+  assert.ok(unchecked.score < 45);
+
+  const synthOnly = computeEvidenceConfidence({
+    claimAudit: audit([
+      claim({ centrality: "synthesis", status: "uncertain", verdict: "NOT_ENOUGH_EVIDENCE" }),
+    ]),
+    references: refs,
+  });
+  assert.equal(synthOnly.status, "unavailable");
+  assert.equal(synthOnly.score, null);
+  assert.equal(synthOnly.level, "Unavailable");
+
+  assert.equal(sourceDomain({ id: "d1", source: "doi", title: "T", doi: "doi: 10.1016/j.cell.2020.01.001" }), "doi:10.1016");
+  assert.equal(sourceDomain({ id: "d2", source: "arxiv", title: "T", url: "https://arxiv.org/abs/1706.03762" }), "doi:10.48550");
 });

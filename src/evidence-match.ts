@@ -94,11 +94,12 @@ function counterquoteOnlyStatesUncertainty(quote: string, claim: string): boolea
   );
 }
 
-function counterquoteOnlyLimitsEvidence(
-  a: NonNullable<ClaimEvidenceMatch["assertions"]>[number]
+function counterquoteOnlyLimitsEvidenceText(
+  quote: string,
+  claimText: string,
+  claimType?: "source_description" | "world_fact"
 ): boolean {
-  const quote = a.counterQuote?.quote || "";
-  if (counterquoteOnlyStatesUncertainty(quote, a.text)) return true;
+  if (counterquoteOnlyStatesUncertainty(quote, claimText)) return true;
   const missingObservation =
     /\b(?:not|never)\s+(?:\w+\s+){0,2}(?:measured|measure|collected|collect|tracked|track|reported|report|tested|test|inspected|inspect)\b/i.test(
       quote
@@ -107,14 +108,44 @@ function counterquoteOnlyLimitsEvidence(
       quote
     );
   const assertsMeasurement =
-    /\b(?:measured|collected|recorded|reported|tracked|tested|inspected)\b/i.test(a.text) &&
-    !/\b(?:not|never|no)\b/i.test(a.text);
+    /\b(?:measured|collected|recorded|reported|tracked|tested|inspected)\b/i.test(claimText) &&
+    !/\b(?:not|never|no)\b/i.test(claimText);
   if (missingObservation && !assertsMeasurement) return true;
   return (
-    a.claimType === "world_fact" &&
+    claimType === "world_fact" &&
     /\b(?:simulat(?:e|ed|es|ion|ing)|illustrative|hypothetical)\b/i.test(quote) &&
-    !/\b(?:simulat(?:e|ed|es|ion|ing)|illustrative|hypothetical)\b/i.test(a.text)
+    !/\b(?:simulat(?:e|ed|es|ion|ing)|illustrative|hypothetical)\b/i.test(claimText)
   );
+}
+
+function counterquoteOnlyLimitsEvidence(
+  a: NonNullable<ClaimEvidenceMatch["assertions"]>[number]
+): boolean {
+  return counterquoteOnlyLimitsEvidenceText(a.counterQuote?.quote || "", a.text, a.claimType);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isMeaningfulRestrictionQuote(quote: string): boolean {
+  const norm = assertionText(quote);
+  if (norm.length < 4) return false;
+  if (norm.length >= 8) return true;
+  const words = norm.split(/\s+/).filter(Boolean);
+  return words.length >= 2 || /\d/.test(norm);
+}
+
+function containsNormalizedRestriction(haystack: string, needle: string): boolean {
+  const normHaystack = assertionText(haystack).toLowerCase();
+  const normNeedle = assertionText(needle).toLowerCase();
+  if (!normHaystack || !normNeedle) return false;
+  const startsWord = /^[a-z0-9]/.test(normNeedle);
+  const endsWord = /[a-z0-9]$/.test(normNeedle);
+  const pattern = `${startsWord ? "(?<![a-z0-9])" : ""}${escapeRegExp(normNeedle)}${
+    endsWord ? "(?![a-z0-9])" : ""
+  }`;
+  return new RegExp(pattern, "i").test(normHaystack);
 }
 
 /** Number contiguous source spans before review so models select by ID instead of retyping text. */
@@ -140,8 +171,9 @@ export function sourcePassages(
         const boundary = text.lastIndexOf(" ", end);
         if (boundary > start + 500) end = boundary;
       }
-      if (end - start >= 20) {
-        passages.push({ id: `${number}:${start}`, quote: text.slice(start, end).trim() });
+      const quote = text.slice(start, end).trim();
+      if (quote.length >= 20) {
+        passages.push({ id: `${number}:${start}`, quote });
       }
       if (end === limit) break;
       const boundary = text.indexOf(" ", end - 180);
@@ -542,6 +574,7 @@ export function validateRelationshipReview(
         restriction?.reportQuote === null ? null : scope(restriction?.reportQuote);
       if (
         !sourceQuote ||
+        normalize(sourceQuote).length < 4 ||
         reportQuote === undefined ||
         (restriction?.reportQuote !== null && !reportQuote) ||
         !located.evidenceMatch.passages.some((p) =>
@@ -554,11 +587,10 @@ export function validateRelationshipReview(
       }
       if (
         reportQuote &&
-        ![claim, paragraphContext].some(
-          (text) =>
-            compactAssertion(text).includes(compactAssertion(reportQuote)) &&
-            compactAssertion(reportQuote).length > 0
-        )
+        (!isMeaningfulRestrictionQuote(reportQuote) ||
+          ![claim, paragraphContext].some((text) =>
+            containsNormalizedRestriction(text, reportQuote)
+          ))
       ) {
         return fail(
           `The stated report restriction was not found in the original claim or paragraphContext.`
@@ -589,7 +621,7 @@ export function validateRelationshipReview(
         return fail("A conflicting relationship requires an exact counterquote.");
       }
       counterQuote = { citationNumber: counter.citationNumber as number, quote };
-      uncertaintyOnly = counterquoteOnlyStatesUncertainty(quote, claim);
+      uncertaintyOnly = counterquoteOnlyLimitsEvidenceText(quote, claim);
     }
     const blocksEntailment = missingRestriction && link.relation === "entailed";
     relationships.push({

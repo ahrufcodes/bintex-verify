@@ -33,15 +33,21 @@ import {
   isExaConfigured,
   type ExaClientOptions,
 } from "./exa.js";
-import { selectEvidenceExcerpt } from "./source-excerpts.js";
+import { decodeEntities, selectEvidenceExcerpt } from "./source-excerpts.js";
 import type { StructuredCitation } from "./types.js";
+import { DEFAULT_USER_AGENT } from "./version.js";
+import { cancelResponseBody, isSafePublicHttpUrl } from "./net-safety.js";
 
 export const MAX_AUDIT_REFERENCES = 25;
 export const MAX_AUDIT_CLAIMS = 20;
 const CLAIM_BATCH_SIZE = 6;
 const PUBMED_EFETCH_TIMEOUT_MS = 6500;
-const DEFAULT_USER_AGENT =
-  "bintex-verify/0.1.0 (https://github.com/ahrufcodes/bintex-verify; mailto:support@bintex.life)";
+const VALID_CLAIM_VERDICTS = new Set<ClaimAuditVerdict>([
+  "supported",
+  "partial",
+  "unsupported",
+  "inconclusive",
+]);
 
 export type ClaimAuditVerdict =
   | "supported"
@@ -96,6 +102,7 @@ export interface DraftClaimAudit {
   verdict: ClaimAuditVerdict;
   reason: string;
   evidenceQuote?: string;
+  quoteVerified?: boolean;
   evidenceSourceRefId?: string;
   evidenceSourceTitle?: string;
   evidenceSourceUrl?: string;
@@ -122,6 +129,7 @@ export interface CitationCheckReport {
   claims: DraftClaimAudit[];
   truncatedReferences: boolean;
   truncatedClaims: boolean;
+  judgeErrors?: string[];
 }
 
 export interface SessionExcerptHint {
@@ -232,9 +240,9 @@ export function parseBibliographyEntries(bibliographyText: string): ExtractedDra
     const looksLikeNewRef =
       Boolean(current) &&
       /[.?!)]$/.test(current!.text) &&
-      (/^[A-Z][a-zA-Z'-]+,\s*[A-Z]/.test(trimmed) ||
-        /^[A-Z][a-zA-Z'-]+\s+(?:et\s+al\.|[A-Z]\.?)\s*\(?(?:19|20)\d{2}/.test(trimmed) ||
-        trimmed.length >= 40);
+      (/^[A-Z][a-zA-Z'’-]+,\s*[A-Z]/.test(trimmed) ||
+        /^[A-Z][a-zA-Z'’-]+\s+(?:et\s+al\.|[A-Z]\.?)\s*\(?(?:19|20)\d{2}/.test(trimmed) ||
+        /^[A-Z]\.\s+[A-Z][a-zA-Z'’-]+/.test(trimmed));
 
     if (!current) {
       current = { explicitNum: null, text: trimmed };
@@ -342,7 +350,7 @@ function expandNumericCitations(raw: string): number[] {
     if (range) {
       const start = parseInt(range[1], 10);
       const end = parseInt(range[2], 10);
-      if (Number.isFinite(start) && Number.isFinite(end) && end >= start && end - start <= 12) {
+      if (Number.isFinite(start) && Number.isFinite(end) && end >= start && end - start <= 50) {
         for (let n = start; n <= end; n++) out.push(n);
       }
       continue;
@@ -354,10 +362,13 @@ function expandNumericCitations(raw: string): number[] {
 }
 
 function splitProseSentences(bodyText: string): string[] {
-  const paragraphs = bodyText
+  // Isolate Markdown heading lines from adjacent prose so single-newline headings
+  // (e.g. "## Results\nClaim text [1].") never swallow the following paragraph.
+  const separated = bodyText.replace(/(^|\n)(#{1,6}\s+[^\n]+)/g, "$1\n\n$2\n\n");
+  const paragraphs = separated
     .split(/\n{2,}/)
     .map((p) => p.replace(/\n+/g, " ").replace(/\s+/g, " ").trim())
-    .filter((p) => p.length >= 25 && !/^#{1,4}\s/.test(p));
+    .filter((p) => p.length >= 25 && !/^#{1,6}\s/.test(p));
 
   const sentences: string[] = [];
   for (const para of paragraphs) {
@@ -374,9 +385,14 @@ function splitProseSentences(bodyText: string): string[] {
   return sentences;
 }
 
-const NUMERIC_CITE_RE = /\[(\d+(?:\s*[-–—,]\s*\d+)*)\]/g;
-const AUTHOR_YEAR_PAREN_RE =
-  /\(([A-Z][a-zA-Z'’-]+(?:\s+(?:et\s+al\.?|(?:&|and)\s+[A-Z][a-zA-Z'’-]+))?,\s*(?:19|20)\d{2}[a-z]?(?:\s*;\s*[A-Z][a-zA-Z'’-]+(?:\s+(?:et\s+al\.?|(?:&|and)\s+[A-Z][a-zA-Z'’-]+))?,\s*(?:19|20)\d{2}[a-z]?)*)\)/g;
+const NUMERIC_CITE_RE = /\[(\d+(?:\s*[-–—,]\s*\d+)*)\](?!\()/g;
+const AUTHOR_NAME_PART =
+  "(?:(?:de|del|della|der|di|du|la|le|van|von)\\s+)*\\p{Lu}[\\p{L}'’-]+";
+const AUTHOR_YEAR_ENTRY = `${AUTHOR_NAME_PART}(?:\\s+(?:et\\s+al\\.?|(?:&|and)\\s+${AUTHOR_NAME_PART}))?,\\s*(?:19|20)\\d{2}[a-z]?`;
+const AUTHOR_YEAR_PAREN_RE = new RegExp(
+  `\\((${AUTHOR_YEAR_ENTRY}(?:\\s*;\\s*${AUTHOR_YEAR_ENTRY})*)\\)`,
+  "gu"
+);
 
 export function extractCitedClaimsFromDraft(
   bodyText: string,
@@ -424,9 +440,10 @@ export function extractCitedClaimsFromDraft(
       markers.push(marker);
       const innerEntries = m[1].split(";").map((s) => s.trim()).filter(Boolean);
       for (const entry of innerEntries) {
-        const pair = entry.match(/^([A-Z][a-zA-Z'’-]+).*?((?:19|20)\d{2})/);
+        const pair = entry.match(/^((?:(?:de|del|della|der|di|du|la|le|van|von)\s+)*\p{Lu}[\p{L}'’-]+).*?((?:19|20)\d{2})/u);
         if (!pair) continue;
-        const surname = pair[1]
+        const surnameTokens = pair[1].trim().split(/\s+/);
+        const surname = surnameTokens[surnameTokens.length - 1]
           .toLowerCase()
           .normalize("NFD")
           .replace(/[\u0300-\u036f]/g, "");
@@ -470,25 +487,36 @@ function normalizeForSubstringMatch(text: string): string {
     .trim();
 }
 
-export function verifyVerbatimQuote(
+function verifyVerbatimQuoteDetailed(
   quote: string | undefined | null,
   sourceText: string,
   claim: string
-): string | undefined {
+): { quote?: string; matchedModelQuote: boolean } {
   const cleanSource = sourceText.trim();
-  if (!cleanSource) return undefined;
+  if (!cleanSource) return { quote: undefined, matchedModelQuote: false };
 
   if (quote && quote.trim().length >= 16) {
     const cleanQuote = quote.trim().replace(/^[“"']+|[”"']+$/g, "").trim();
     const normSource = normalizeForSubstringMatch(cleanSource);
     const normQuote = normalizeForSubstringMatch(cleanQuote);
     if (normQuote.length >= 16 && normSource.includes(normQuote)) {
-      return cleanQuote.slice(0, 320);
+      return { quote: cleanQuote.slice(0, 320), matchedModelQuote: true };
     }
   }
 
   const excerpt = selectEvidenceExcerpt(cleanSource, claim, 280).trim();
-  return excerpt && excerpt.length >= 16 ? excerpt : undefined;
+  return {
+    quote: excerpt && excerpt.length >= 16 ? excerpt : undefined,
+    matchedModelQuote: false,
+  };
+}
+
+export function verifyVerbatimQuote(
+  quote: string | undefined | null,
+  sourceText: string,
+  claim: string
+): string | undefined {
+  return verifyVerbatimQuoteDetailed(quote, sourceText, claim).quote;
 }
 
 // ============================================================================
@@ -497,30 +525,32 @@ export function verifyVerbatimQuote(
 
 async function fetchPubMedAbstracts(pmids: string[]): Promise<Map<string, string>> {
   const out = new Map<string, string>();
-  const unique = Array.from(new Set(pmids.filter((p) => /^\d{6,9}$/.test(p)))).slice(0, 20);
+  const unique = Array.from(
+    new Set(pmids.map((p) => p.trim()).filter((p) => /^\d{1,9}$/.test(p)))
+  ).slice(0, 20);
   if (unique.length === 0) return out;
 
   try {
-    const url = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&id=${unique.join(",")}&retmode=xml`;
+    const idParam = unique.map((p) => encodeURIComponent(p)).join(",");
+    const url = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&id=${idParam}&retmode=xml`;
     const res = await fetch(url, {
       headers: { "User-Agent": DEFAULT_USER_AGENT },
       signal: AbortSignal.timeout(PUBMED_EFETCH_TIMEOUT_MS),
     });
-    if (!res.ok) return out;
+    if (!res.ok) {
+      await cancelResponseBody(res);
+      return out;
+    }
     const xml = await res.text();
     const articles = xml.split(/<PubmedArticle[\s>]/i).slice(1);
     for (const chunk of articles) {
-      const pmidMatch = chunk.match(/<PMID[^>]*>(\d+)<\/PMID>/i);
+      const pmidMatch = chunk.match(/<PMID[^<>]*>(\d+)<\/PMID>/i);
       if (!pmidMatch) continue;
       const abstractParts = Array.from(
-        chunk.matchAll(/<AbstractText[^>]*>([\s\S]*?)<\/AbstractText>/gi)
+        chunk.matchAll(/<AbstractText[^<>]*>([\s\S]*?)<\/AbstractText>/gi)
       )
         .map((m) =>
-          m[1]
-            .replace(/<[^>]+>/g, " ")
-            .replace(/&lt;/g, "<")
-            .replace(/&gt;/g, ">")
-            .replace(/&amp;/g, "&")
+          decodeEntities(m[1].replace(/<[^<>]+>/g, " "))
             .replace(/\s+/g, " ")
             .trim()
         )
@@ -566,6 +596,8 @@ export interface CitationCheckParams {
   sessionExcerpts?: SessionExcerptHint[];
   checkClaims?: boolean;
   judgeBatch?: EntailmentJudgeFn;
+  /** When true, downgrade LLM `supported` verdicts to `inconclusive` if the judge's quote is not found verbatim in the source excerpt. */
+  strictQuotes?: boolean;
   maxReferences?: number;
   maxClaims?: number;
   concurrency?: number;
@@ -577,8 +609,14 @@ export interface CitationCheckParams {
 export async function runCitationCheck(
   params: CitationCheckParams
 ): Promise<CitationCheckReport> {
-  const maxRefs = params.maxReferences ?? MAX_AUDIT_REFERENCES;
-  const maxClaims = params.maxClaims ?? MAX_AUDIT_CLAIMS;
+  const maxRefs =
+    params.maxReferences !== undefined && Number.isFinite(params.maxReferences)
+      ? Math.max(0, Math.floor(params.maxReferences))
+      : MAX_AUDIT_REFERENCES;
+  const maxClaims =
+    params.maxClaims !== undefined && Number.isFinite(params.maxClaims)
+      ? Math.max(0, Math.floor(params.maxClaims))
+      : MAX_AUDIT_CLAIMS;
 
   const { bodyText, references: extractedRefs } = extractDraftReferences(
     params.text || "",
@@ -635,12 +673,15 @@ export async function runCitationCheck(
   const auditedById = new Map<string, DraftReferenceAudit>();
   for (const r of auditedReferences) auditedById.set(r.id, r);
 
-  const extractedClaims = extractCitedClaimsFromDraft(bodyText, refsToAudit);
+  // Match inline citations against ALL extracted bibliography entries so references
+  // beyond `maxReferences` are never falsely flagged as orphan citations.
+  const extractedClaims = extractCitedClaimsFromDraft(bodyText, extractedRefs);
   const truncatedClaims = extractedClaims.length > maxClaims;
   const claimsToAudit = extractedClaims.slice(0, maxClaims);
 
   // Tier 2: Claim Entailment & Verbatim Quote Provenance
   const auditedClaims: DraftClaimAudit[] = [];
+  const judgeErrors: string[] = [];
 
   if (params.checkClaims !== false && claimsToAudit.length > 0) {
     const excerptByRefId = new Map<string, string>();
@@ -660,13 +701,16 @@ export async function runCitationCheck(
       if (best) {
         excerptByRefId.set(ref.id, best);
       } else {
+        const isConfirmedUnfound =
+          audited?.status === "major_inconsistency" && !audited?.canonical;
+        if (isConfirmedUnfound) continue;
         const pmid = audited?.canonical?.pmid || ref.pmid;
-        if (pmid && audited?.status !== "major_inconsistency") {
+        if (pmid) {
           pmidsNeedingAbstract.push({ refId: ref.id, pmid });
         } else {
           const candidateUrl =
             audited?.canonical?.oaPdfUrl || audited?.canonical?.url || ref.url;
-          if (candidateUrl && audited?.status !== "major_inconsistency") {
+          if (candidateUrl && isSafePublicHttpUrl(candidateUrl)) {
             urlsNeedingExaContent.push({ refId: ref.id, url: candidateUrl });
           }
         }
@@ -688,13 +732,24 @@ export async function runCitationCheck(
 
     for (const item of pmidsNeedingAbstract) {
       const text = pmAbstracts.get(item.pmid);
-      if (text) excerptByRefId.set(item.refId, text);
+      if (text) {
+        excerptByRefId.set(item.refId, text);
+        const refAudit = auditedById.get(item.refId);
+        if (refAudit?.canonical && !refAudit.canonical.abstract) {
+          refAudit.canonical.abstract = text;
+        }
+      }
     }
     for (const item of urlsNeedingExaContent) {
       if (excerptByRefId.has(item.refId)) continue;
       const hit = findExaContent(exaContents, item.url);
       if (hit?.text && hit.text.length >= 60) {
-        excerptByRefId.set(item.refId, hit.text.slice(0, 2200));
+        const snippet = hit.text.slice(0, 2200);
+        excerptByRefId.set(item.refId, snippet);
+        const refAudit = auditedById.get(item.refId);
+        if (refAudit?.canonical && !refAudit.canonical.abstract) {
+          refAudit.canonical.abstract = snippet;
+        }
       }
     }
 
@@ -714,6 +769,16 @@ export async function runCitationCheck(
       const citedAudits = claim.citedRefIds
         .map((id) => auditedById.get(id))
         .filter((r): r is DraftReferenceAudit => Boolean(r));
+
+      if (citedAudits.length === 0 && claim.citedRefIds.length > 0) {
+        preJudged.set(claim.id, {
+          ...claim,
+          verdict: "inconclusive",
+          reason:
+            "Cited reference exists in the bibliography but was outside the maxReferences audit cap; increase maxReferences to verify this claim.",
+        });
+        continue;
+      }
 
       const allMajorBroken =
         citedAudits.length > 0 &&
@@ -789,8 +854,10 @@ export async function runCitationCheck(
             try {
               const outputs = await params.judgeBatch!(batch);
               for (const out of outputs) judgedById.set(out.id, out);
-            } catch {
-              // Individual batch error degrades cleanly to inconclusive
+            } catch (err) {
+              const message =
+                err instanceof Error ? err.message : String(err || "Unknown judge error");
+              judgeErrors.push(message);
             }
           }
         })
@@ -826,9 +893,24 @@ export async function runCitationCheck(
         continue;
       }
 
-      const verifiedQuote = chosenSource
-        ? verifyVerbatimQuote(judged.quote, chosenSource.excerpt, claim.sentence)
-        : undefined;
+      const quoteCheck = chosenSource
+        ? verifyVerbatimQuoteDetailed(judged.quote, chosenSource.excerpt, claim.sentence)
+        : { quote: undefined, matchedModelQuote: false };
+
+      let verdict: ClaimAuditVerdict = VALID_CLAIM_VERDICTS.has(judged.verdict)
+        ? judged.verdict
+        : "inconclusive";
+      const baseReason =
+        typeof judged.reason === "string" && judged.reason.trim()
+          ? judged.reason.trim()
+          : "Automated entailment check completed.";
+
+      let quoteNote = "";
+      if (params.strictQuotes && verdict === "supported" && !quoteCheck.matchedModelQuote) {
+        verdict = "inconclusive";
+        quoteNote =
+          " (Downgraded to inconclusive: model quote did not appear verbatim in the source excerpt.)";
+      }
 
       const orphanSuffix =
         claim.orphanMarkers.length > 0
@@ -837,9 +919,10 @@ export async function runCitationCheck(
 
       auditedClaims.push({
         ...claim,
-        verdict: judged.verdict,
-        reason: `${judged.reason.trim()}${orphanSuffix}`.trim(),
-        evidenceQuote: verifiedQuote,
+        verdict,
+        reason: `${baseReason}${quoteNote}${orphanSuffix}`.trim(),
+        evidenceQuote: quoteCheck.quote,
+        quoteVerified: quoteCheck.matchedModelQuote,
         evidenceSourceRefId: chosenSource?.refId,
         evidenceSourceTitle: chosenSource?.title,
         evidenceSourceUrl: refAudit?.canonical?.url || refAudit?.canonical?.oaPdfUrl,
@@ -868,6 +951,7 @@ export async function runCitationCheck(
     claims: auditedClaims,
     truncatedReferences,
     truncatedClaims,
+    ...(judgeErrors.length > 0 ? { judgeErrors } : {}),
   };
 }
 

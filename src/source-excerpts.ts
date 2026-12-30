@@ -17,12 +17,23 @@ export function abstractFromInvertedIndex(
   inverted: Record<string, number[]> | null | undefined,
   maxChars = 2200
 ): string | null {
-  if (!inverted) return null;
-  const slots: string[] = [];
+  if (!inverted || typeof inverted !== "object") return null;
+  const MAX_POSITION = 50_000;
+  const MAX_TOKENS = 50_000;
+  const slotMap = new Map<number, string>();
   for (const [word, positions] of Object.entries(inverted)) {
-    for (const position of positions) slots[position] = word;
+    if (!word || !Array.isArray(positions)) continue;
+    for (const position of positions) {
+      if (Number.isInteger(position) && position >= 0 && position <= MAX_POSITION) {
+        slotMap.set(position, word);
+        if (slotMap.size >= MAX_TOKENS) break;
+      }
+    }
+    if (slotMap.size >= MAX_TOKENS) break;
   }
-  const text = slots.filter(Boolean).join(" ").trim();
+  if (slotMap.size === 0) return null;
+  const ordered = [...slotMap.entries()].sort((a, b) => a[0] - b[0]);
+  const text = ordered.map(([, word]) => word).join(" ").trim();
   return text ? text.slice(0, maxChars) : null;
 }
 
@@ -160,7 +171,8 @@ export function selectEvidenceExcerpt(
 
 export function readableMarkdown(raw: string): { title?: string; content: string } {
   const title = raw.match(/^Title:\s*(.+)$/m)?.[1]?.trim();
-  let content = raw.replace(/^[\s\S]*?^Markdown Content:\s*\n/m, "").trim();
+  const marker = /^Markdown Content:[ \t]*\r?\n/m.exec(raw);
+  let content = (marker ? raw.slice(marker.index + marker[0].length) : raw).trim();
   const heading = /^(?:#\s+[^\n]+|[^\n]+\n={3,}\s*)$/m.exec(content);
   if (heading && /\[Skip to main content\]|^Navigation\s*$/m.test(content.slice(0, heading.index))) {
     const prefix = content.slice(0, heading.index);
@@ -176,7 +188,7 @@ export function readableMarkdown(raw: string): { title?: string; content: string
   return { title: title || content.match(/^#\s+(.+)$/m)?.[1]?.trim(), content };
 }
 
-function decodeEntities(text: string): string {
+export function decodeEntities(text: string): string {
   const named: Record<string, string> = {
     amp: "&",
     lt: "<",
@@ -197,33 +209,117 @@ function decodeEntities(text: string): string {
   });
 }
 
+function stripHtmlCommentsLinear(html: string): string {
+  let out = "";
+  let pos = 0;
+  while (pos < html.length) {
+    const open = html.indexOf("<!--", pos);
+    if (open === -1) {
+      out += html.slice(pos);
+      break;
+    }
+    const close = html.indexOf("-->", open + 4);
+    if (close === -1) {
+      out += html.slice(pos);
+      break;
+    }
+    out += html.slice(pos, open);
+    pos = close + 3;
+  }
+  return out;
+}
+
+function stripHtmlElementLinear(html: string, tagName: string): string {
+  const lower = html.toLowerCase();
+  const openPrefix = `<${tagName}`;
+  const closePrefix = `</${tagName}`;
+  let out = "";
+  let pos = 0;
+  while (pos < html.length) {
+    const open = lower.indexOf(openPrefix, pos);
+    if (open === -1) {
+      out += html.slice(pos);
+      break;
+    }
+    const afterName = lower[open + openPrefix.length];
+    if (afterName && /[a-z0-9_-]/.test(afterName)) {
+      out += html.slice(pos, open + openPrefix.length);
+      pos = open + openPrefix.length;
+      continue;
+    }
+    const openEnd = html.indexOf(">", open + openPrefix.length);
+    if (openEnd === -1) {
+      out += html.slice(pos);
+      break;
+    }
+    const close = lower.indexOf(closePrefix, openEnd + 1);
+    if (close === -1) {
+      out += html.slice(pos);
+      break;
+    }
+    const closeEnd = html.indexOf(">", close + closePrefix.length);
+    if (closeEnd === -1) {
+      out += html.slice(pos);
+      break;
+    }
+    out += html.slice(pos, open);
+    pos = closeEnd + 1;
+  }
+  return out;
+}
+
+function extractHtmlElementInnerLinear(html: string, tagName: string): string | null {
+  const lower = html.toLowerCase();
+  const openPrefix = `<${tagName}`;
+  const closePrefix = `</${tagName}`;
+  let pos = 0;
+  while (pos < html.length) {
+    const open = lower.indexOf(openPrefix, pos);
+    if (open === -1) return null;
+    const afterName = lower[open + openPrefix.length];
+    if (afterName && /[a-z0-9_-]/.test(afterName)) {
+      pos = open + openPrefix.length;
+      continue;
+    }
+    const openEnd = html.indexOf(">", open + openPrefix.length);
+    if (openEnd === -1) return null;
+    const close = lower.indexOf(closePrefix, openEnd + 1);
+    if (close === -1) return null;
+    return html.slice(openEnd + 1, close);
+  }
+  return null;
+}
+
 export function readableHtml(html: string): { title?: string; content: string } {
-  const clean = html
-    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
-    .replace(/<!--[\s\S]*?-->/g, "");
+  let clean = stripHtmlCommentsLinear(html);
+  clean = stripHtmlElementLinear(clean, "script");
+  clean = stripHtmlElementLinear(clean, "style");
   const plain = (value: string) =>
     decodeEntities(
       value
-        .replace(/<(?:br|hr)\b[^>]*>|<\/(?:p|div|h[1-6]|pre|li|section|tr|td|th)>/gi, "\n\n")
-        .replace(/<[^>]+>/g, "")
+        .replace(/<(?:br|hr)\b[^<>]*>|<\/(?:p|div|h[1-6]|pre|li|section|tr|td|th)>/gi, "\n\n")
+        .replace(/<[^<>]+>/g, "")
     )
       .replace(/[\t \r]+/g, " ")
       .replace(/ *\n */g, "\n")
       .replace(/\n{3,}/g, "\n\n")
       .trim();
   const title = plain(
-    clean.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i)?.[1] ||
-      clean.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1] ||
+    extractHtmlElementInnerLinear(clean, "h1") ||
+      extractHtmlElementInnerLinear(clean, "title") ||
       ""
   );
-  const article =
-    clean.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i)?.[1] ||
-    clean.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i)?.[1] ||
-    clean.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i)?.[1] ||
+  let article =
+    extractHtmlElementInnerLinear(clean, "article") ||
+    extractHtmlElementInnerLinear(clean, "main") ||
+    extractHtmlElementInnerLinear(clean, "body") ||
     clean;
+  article = stripHtmlElementLinear(article, "nav");
+  article = stripHtmlElementLinear(article, "aside");
+  article = stripHtmlElementLinear(article, "footer");
   return {
     title: title || undefined,
-    content: plain(article.replace(/<(nav|aside|footer)\b[^>]*>[\s\S]*?<\/\1>/gi, "")),
+    content: plain(article),
   };
 }
 
